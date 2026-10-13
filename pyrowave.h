@@ -400,7 +400,9 @@ typedef struct pyrowave_gpu_external_reference
 
 typedef struct pyrowave_gpu_buffers
 {
-	// All 3 planes must be provided. For NV12 images, pass in the same plane for Cb and Cr, but use swizzle
+	// All 3 planes must be provided, unless the fragment decoder should write RGB itself:
+	// then planes[0] is one RGBA color attachment and the other two images are VK_NULL_HANDLE.
+	// For NV12 images, pass in the same plane for Cb and Cr, but use swizzle
 	// to select R and G planes to fake a YUV420P image.
 	// Very slightly less efficient, but should barely be measurable.
 	// pyrowave_image_get_image_view() can be used as a helper to fill these in.

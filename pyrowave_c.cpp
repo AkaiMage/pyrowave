@@ -974,14 +974,22 @@ static bool wrap_view(Device *device, const pyrowave_image_view &view, ImageHand
 
 bool WrappedViewBuffers::wrap(Device *device, const pyrowave_gpu_buffers *buffers, VkImageUsageFlags usage)
 {
+	int present = 0;
 	for (int i = 0; i < 3; i++)
 	{
+		planes[i] = nullptr;
+		if (buffers->planes[i].image == VK_NULL_HANDLE)
+			continue;
 		if (!wrap_view(device, buffers->planes[i], wrapped_images[i], image_views[i], usage))
 			return false;
 		planes[i] = image_views[i].get();
+		present++;
 	}
 
-	return true;
+	// Three YUV planes, or one RGBA image for the fused final fragment pass.
+	if (present == 3)
+		return true;
+	return present == 1 && planes[0];
 }
 
 static void pyrowave_device_wait_semaphore(Device *device, CommandBuffer::Type queue_type, const pyrowave_gpu_sync_operation *acquire, VkPipelineStageFlags2 stages)

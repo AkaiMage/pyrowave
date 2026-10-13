@@ -6,12 +6,23 @@
 #include "image.hpp"
 #include "math.hpp"
 #include "pyrowave_common.hpp"
+#include "shaders/idwt_rgb_spv.h"
 #include <algorithm>
+#include <cstdarg>
+#include <cstdio>
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
 
 namespace PyroWave
 {
 using namespace Granite;
 using namespace Vulkan;
+
+namespace
+{
+void pyro_log(const char *fmt, ...);
+}
 
 struct DequantizerPushData
 {
@@ -50,6 +61,9 @@ struct Decoder::Impl final : public WaveletBuffers
 	bool dequant(CommandBuffer &cmd);
 	bool idwt(CommandBuffer &cmd, const ViewBuffers &views);
 	bool idwt_fragment(CommandBuffer &cmd, const ViewBuffers &views);
+	// Final 4:4:4 pass that writes RGBA instead of three R8 planes.
+	Program *fused_rgb = nullptr;
+	Program *request_fused_rgb_program();
 	void init_block_meta() override;
 	void clear();
 
@@ -100,7 +114,13 @@ void Decoder::Impl::upload_payload(CommandBuffer &cmd)
 			payload_u32_view = device->create_buffer_view(view_info);
 		}
 
-		// This shouldn't happen to demote to texel buffers if we need to deal with massive gigantic payloads.
+		// A frame larger than the aliased image drops back to texel buffers for the rest of the stream.
+		if (payload_data && (payload_r8_image || payload_r16_image || payload_r32_image))
+		{
+			pyro_log("dequant demoted to texel, payload %llu exceeds buffer %llu",
+			         static_cast<unsigned long long>(required_size_padded),
+			         static_cast<unsigned long long>(payload_data->get_create_info().size));
+		}
 		payload_r8_image.reset();
 		payload_r16_image.reset();
 		payload_r32_image.reset();
@@ -383,8 +403,55 @@ bool Decoder::Impl::dequant(CommandBuffer &cmd)
 	return true;
 }
 
+Program *Decoder::Impl::request_fused_rgb_program()
+{
+	if (fused_rgb)
+		return fused_rgb;
+
+	// idwt_fs[2] reflection. output_mask is byte 332: magic 8, four 80-byte
+	// descriptor sets, then input_mask. That mask is 7 for three R8 outputs.
+	// The fused shader keeps the same bindings, 24-byte push constant, and spec
+	// ids 0..3, and writes one vec4 at location 0.
+	constexpr int kFs2Reflection = 4176;
+	constexpr int kReflectionBytes = 348;
+	constexpr int kOutputMask = 332;
+	const uint8_t *src = reflection_bank + kFs2Reflection;
+	if (src[kOutputMask] != 7 || src[336] != 24 || src[340] != 15)
+	{
+		pyro_log("fused color reflection mismatch %u %u %u", src[kOutputMask], src[336], src[340]);
+		return nullptr;
+	}
+
+	uint8_t bytes[kReflectionBytes];
+	memcpy(bytes, src, sizeof(bytes));
+	bytes[kOutputMask] = 1;
+	bytes[kOutputMask + 1] = 0;
+	bytes[kOutputMask + 2] = 0;
+	bytes[kOutputMask + 3] = 0;
+
+	ResourceLayout layout;
+	if (!layout.unserialize(bytes, sizeof(bytes)))
+	{
+		pyro_log("fused color reflection rejected");
+		return nullptr;
+	}
+
+	auto *fragment = device->request_shader(idwt_rgb_spv, sizeof(idwt_rgb_spv), &layout);
+	fused_rgb = fragment ? device->request_program(shaders.idwt_vs, fragment) : nullptr;
+	if (!fused_rgb)
+		pyro_log("fused color program rejected");
+	else
+		pyro_log("fused color pass");
+	return fused_rgb;
+}
+
 bool Decoder::Impl::idwt_fragment(CommandBuffer &cmd, const ViewBuffers &views)
 {
+	// A missing Cb plane means plane 0 is the RGBA target of the fused final pass.
+	const bool rgb_target = views.planes[0] && !views.planes[1] && !views.planes[2];
+	if (rgb_target && chroma != ChromaSubsampling::Chroma444)
+		return false;
+
 	const auto add_discard = [&](const Vulkan::Image *img) {
 		if (img)
 		{
@@ -523,7 +590,17 @@ bool Decoder::Impl::idwt_fragment(CommandBuffer &cmd, const ViewBuffers &views)
 				add_read_only(comp.get());
 		cmd.end_barrier_batch();
 
-		if (has_chroma_output)
+		const bool rgb_final = rgb_target && output_level < 0;
+		if (rgb_final)
+		{
+			rp_info.num_color_attachments = 1;
+			rp_info.store_attachments = 0x1;
+			rp_info.color_attachments[0] = views.planes[0];
+			horiz_prog = request_fused_rgb_program();
+			if (!horiz_prog)
+				return false;
+		}
+		else if (has_chroma_output)
 		{
 			rp_info.num_color_attachments = 3;
 			rp_info.store_attachments = 0x7;
@@ -534,12 +611,15 @@ bool Decoder::Impl::idwt_fragment(CommandBuffer &cmd, const ViewBuffers &views)
 			rp_info.store_attachments = 0x1;
 		}
 
-		for (uint32_t comp = 0; comp < rp_info.num_color_attachments; comp++)
+		if (!rgb_final)
 		{
-			if (output_level < 0 || (output_level == 0 && chroma == ChromaSubsampling::Chroma420 && comp != 0))
-				rp_info.color_attachments[comp] = views.planes[comp];
-			else
-				rp_info.color_attachments[comp] = &fragment.levels[output_level].horiz[comp]->get_view();
+			for (uint32_t comp = 0; comp < rp_info.num_color_attachments; comp++)
+			{
+				if (output_level < 0 || (output_level == 0 && chroma == ChromaSubsampling::Chroma420 && comp != 0))
+					rp_info.color_attachments[comp] = views.planes[comp];
+				else
+					rp_info.color_attachments[comp] = &fragment.levels[output_level].horiz[comp]->get_view();
+			}
 		}
 
 		cmd.begin_render_pass(rp_info);
@@ -932,14 +1012,88 @@ bool Decoder::device_prefers_fragment_path(Vulkan::Device &device)
 	}
 }
 
+namespace
+{
+void pyro_log(const char *fmt, ...)
+{
+	char buffer[384];
+	va_list args;
+	va_start(args, fmt);
+	std::vsnprintf(buffer, sizeof(buffer), fmt, args);
+	va_end(args);
+#ifdef __ANDROID__
+	__android_log_print(ANDROID_LOG_INFO, "alvr", "PyroWave %s", buffer);
+#else
+	LOGI("%s\n", buffer);
+#endif
+}
+
+struct LinearProbe
+{
+	bool ok = false;
+	VkDeviceSize size = 0;
+	VkDeviceSize alignment = 1;
+	uint32_t memory_type_bits = 0;
+	VkDeviceSize row_pitch = 0;
+};
+
+// Unbound linear image. The dequant shader addresses texels, so a padded row pitch is fine,
+// but the alias allocation has to be at least this large and this memory type.
+LinearProbe probe_linear_image(Device *device, VkFormat format, uint32_t width)
+{
+	LinearProbe probe;
+	const auto &table = device->get_device_table();
+	VkImageCreateInfo image = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+	image.imageType = VK_IMAGE_TYPE_2D;
+	image.format = format;
+	image.extent = { width, 1024, 1 };
+	image.mipLevels = 1;
+	image.arrayLayers = 1;
+	image.samples = VK_SAMPLE_COUNT_1_BIT;
+	image.tiling = VK_IMAGE_TILING_LINEAR;
+	image.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+	image.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	image.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+
+	VkImage handle = VK_NULL_HANDLE;
+	if (table.vkCreateImage(device->get_device(), &image, nullptr, &handle) != VK_SUCCESS || !handle)
+		return probe;
+
+	VkMemoryRequirements requirements = {};
+	table.vkGetImageMemoryRequirements(device->get_device(), handle, &requirements);
+	VkImageSubresource subresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 };
+	VkSubresourceLayout layout = {};
+	table.vkGetImageSubresourceLayout(device->get_device(), handle, &subresource, &layout);
+	table.vkDestroyImage(device->get_device(), handle, nullptr);
+
+	probe.ok = requirements.size > 0 && requirements.memoryTypeBits != 0;
+	probe.size = requirements.size;
+	probe.alignment = requirements.alignment ? requirements.alignment : 1;
+	probe.memory_type_bits = requirements.memoryTypeBits;
+	probe.row_pitch = layout.rowPitch;
+	return probe;
+}
+}
+
 void Decoder::Impl::check_linear_texture_support()
 {
-	if (!use_readonly_texel_buffer)
-		return;
+	const auto &limits = device->get_gpu_properties().limits;
+	const auto &features = device->get_device_features();
+	pyro_log("dequant caps texel %u, 8bit storage %d, vendor 0x%x, driver %d, texel path %d",
+	         limits.maxTexelBufferElements,
+	         features.vk12_features.storageBuffer8BitAccess ? 1 : 0,
+	         device->get_gpu_properties().vendorID,
+	         int(features.driver_id),
+	         use_readonly_texel_buffer ? 1 : 0);
 
-	// Texel buffers hit LS path on at least Mali, and most likely they hit slow paths on most mobile IHVs.
-	// Try to promote to linear 2D images instead if we can get away with it.
-	// Texture sampling performance is what mobile IHVs tend to optimize for.
+	if (!use_readonly_texel_buffer)
+	{
+		pyro_log("dequant storage 0 ssbo");
+		return;
+	}
+
+	// Texel buffers hit a slow load/store path on mobile. Sample a linear 2D image instead when the
+	// payload buffer can alias one. The shader's packed coordinates assume these widths.
 	const struct
 	{
 		VkFormat fmt;
@@ -951,47 +1105,107 @@ void Decoder::Impl::check_linear_texture_support()
 		{ VK_FORMAT_R32_UINT, 1024, &payload_r32_image }
 	};
 
-	// Just assume this works. Can't imagine any GPU where this wouldn't work tightly packed.
+	VkDeviceSize bytes = 4ull * 1024ull * 1024ull;
+	VkDeviceSize alignment = 64 * 1024;
+	uint32_t type_bits = UINT32_MAX;
+	VkDeviceSize pitches[3] = {};
+
+	for (int index = 0; index < 3; ++index)
+	{
+		auto &req = reqs[index];
+		VkImageFormatProperties2 props2 = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2 };
+		if (!device->get_image_format_properties(req.fmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR,
+		                                        VK_IMAGE_USAGE_SAMPLED_BIT, 0,
+		                                        nullptr, &props2))
+		{
+			pyro_log("dequant storage 1 texel (format %u linear sampled unsupported)", unsigned(req.fmt));
+			return;
+		}
+		if (props2.imageFormatProperties.maxExtent.width < req.width ||
+		    props2.imageFormatProperties.maxExtent.height < 1024)
+		{
+			pyro_log("dequant storage 1 texel (format %u linear max %u x %u)",
+			         unsigned(req.fmt),
+			         props2.imageFormatProperties.maxExtent.width,
+			         props2.imageFormatProperties.maxExtent.height);
+			return;
+		}
+
+		LinearProbe probe = probe_linear_image(device, req.fmt, req.width);
+		if (!probe.ok)
+		{
+			pyro_log("dequant storage 1 texel (format %u linear image create failed)", unsigned(req.fmt));
+			return;
+		}
+		bytes = std::max(bytes, probe.size);
+		alignment = std::max(alignment, probe.alignment);
+		type_bits &= probe.memory_type_bits;
+		pitches[index] = probe.row_pitch;
+	}
+
+	if (type_bits == 0)
+	{
+		pyro_log("dequant storage 1 texel (no shared linear memory type)");
+		return;
+	}
 
 	BufferCreateInfo bufinfo;
-	bufinfo.size = 4 * 1024 * 1024;
+	bufinfo.size = bytes;
 	bufinfo.usage =
 			VK_BUFFER_USAGE_TRANSFER_DST_BIT |
 			VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
 			VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT;
 	bufinfo.domain = BufferDomain::Device;
-	bufinfo.allocation_requirements.alignment = 64 * 1024;
-	bufinfo.allocation_requirements.size = 4 * 1024 * 1024;
-	bufinfo.allocation_requirements.memoryTypeBits = UINT32_MAX;
+	bufinfo.allocation_requirements.alignment = alignment;
+	bufinfo.allocation_requirements.size = bytes;
+	bufinfo.allocation_requirements.memoryTypeBits = type_bits;
 	payload_data = device->create_buffer(bufinfo);
+	if (!payload_data)
+	{
+		pyro_log("dequant storage 1 texel (payload buffer failed, types 0x%x size %llu)",
+		         type_bits, static_cast<unsigned long long>(bytes));
+		return;
+	}
 	device->set_name(*payload_data, "payload-data");
 
 	const auto *alias = &payload_data->get_allocation();
-
-	// Try to force all linear images to alias each other.
 	for (auto &req : reqs)
 	{
-		VkImageFormatProperties2 props2 = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2 };
-		if (device->get_image_format_properties(req.fmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR,
-		                                        VK_IMAGE_USAGE_SAMPLED_BIT, 0,
-		                                        nullptr, &props2))
-		{
-			if (props2.imageFormatProperties.maxExtent.width >= req.width &&
-			    props2.imageFormatProperties.maxExtent.height >= 1024)
-			{
-				auto info = ImageCreateInfo::immutable_2d_image(req.width, 1024, req.fmt);
-				info.domain = ImageDomain::LinearHost;
-				info.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
-				info.num_memory_aliases = 1;
-				info.layout = ImageLayout::General;
-				info.memory_aliases = &alias;
-				*req.out_handle = device->create_image(info);
-			}
-		}
+		auto info = ImageCreateInfo::immutable_2d_image(req.width, 1024, req.fmt);
+		info.domain = ImageDomain::LinearHost;
+		info.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+		info.num_memory_aliases = 1;
+		info.layout = ImageLayout::General;
+		info.memory_aliases = &alias;
+		*req.out_handle = device->create_image(info);
 	}
 
 	if (payload_r8_image && payload_r16_image && payload_r32_image)
-		LOGI("Using linear textures instead of texel buffers.\n");
+	{
+		pyro_log("dequant storage 2 linear, buffer %llu, pitches %llu %llu %llu, types 0x%x",
+		         static_cast<unsigned long long>(bytes),
+		         static_cast<unsigned long long>(pitches[0]),
+		         static_cast<unsigned long long>(pitches[1]),
+		         static_cast<unsigned long long>(pitches[2]),
+		         type_bits);
+		return;
+	}
+
+	payload_r8_image.reset();
+	payload_r16_image.reset();
+	payload_r32_image.reset();
+
+	BufferViewCreateInfo view_info = {};
+	view_info.buffer = payload_data.get();
+	view_info.range = VK_WHOLE_SIZE;
+	view_info.format = VK_FORMAT_R8_UINT;
+	payload_u8_view = device->create_buffer_view(view_info);
+	view_info.format = VK_FORMAT_R16_UINT;
+	payload_u16_view = device->create_buffer_view(view_info);
+	view_info.format = VK_FORMAT_R32_UINT;
+	payload_u32_view = device->create_buffer_view(view_info);
+	pyro_log("dequant storage 1 texel (linear alias failed, buffer %llu types 0x%x)",
+	         static_cast<unsigned long long>(bytes), type_bits);
 }
 
 bool Decoder::init(Vulkan::Device *device, int width, int height, ChromaSubsampling chroma_, bool fragment_path_)

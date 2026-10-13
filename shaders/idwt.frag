@@ -16,16 +16,25 @@ layout(location = 0, component = 2) in float vIntCoord;
 #elif CHROMA_CONFIG == 2
 #define OUTPUT_PLANES 3
 #define INPUT_PLANES 2
+#elif CHROMA_CONFIG == 3
+// Final 4:4:4 pass only. Same inputs as config 2, one RGBA attachment.
+// Compiled on its own into shaders/idwt_rgb_spv.h. slangmosh.json stays at 3.
+#define OUTPUT_PLANES 4
+#define INPUT_PLANES 2
 #else
 #error "Invalid chroma config"
 #endif
 
+#if OUTPUT_PLANES == 4
+layout(location = 0) out vec4 oRGB;
+#else
 layout(location = 0) out mediump float oY;
 #if OUTPUT_PLANES == 2
 layout(location = 1) out mediump vec2 oCbCr;
 #elif OUTPUT_PLANES == 3
 layout(location = 1) out mediump float oCb;
 layout(location = 2) out mediump float oCr;
+#endif
 #endif
 
 layout(set = 0, binding = 0) uniform mediump texture2D uYEven;
@@ -226,7 +235,27 @@ void main()
 
 	AccumT result = C0 * W0 + C1 * W1 + C2 * W2 + C3 * W3 + C4 * W4;
 
-#if OUTPUT_PLANES == 3
+#if OUTPUT_PLANES == 4
+	// Quantize the same way the R8 attachments did, then apply the full-range
+	// BT.709 matrix the separate color pass used to run.
+	mediump vec3 yuv = result;
+	if (FINAL_Y)
+		yuv.x += 0.5;
+	if (FINAL_CBCR)
+		yuv.yz += 0.5;
+	float y = roundEven(clamp(float(yuv.x), 0.0, 1.0) * 255.0) / 255.0;
+	float cb = roundEven(clamp(float(yuv.y), 0.0, 1.0) * 255.0) / 255.0;
+	float cr = roundEven(clamp(float(yuv.z), 0.0, 1.0) * 255.0) / 255.0;
+	cb -= 128.0 / 255.0;
+	cr -= 128.0 / 255.0;
+	const float kr = 0.2126;
+	const float kg = 0.7152;
+	const float kb = 0.0722;
+	float red = y + cr * (2.0 * (1.0 - kr));
+	float blue = y + cb * (2.0 * (1.0 - kb));
+	float green = (y - kr * red - kb * blue) / kg;
+	oRGB = vec4(clamp(red, 0.0, 1.0), clamp(green, 0.0, 1.0), clamp(blue, 0.0, 1.0), 1.0);
+#elif OUTPUT_PLANES == 3
 	oY = result.x;
 	oCb = result.y;
 	oCr = result.z;
@@ -237,6 +266,7 @@ void main()
 	oY = result;
 #endif
 
+#if OUTPUT_PLANES != 4
 	if (FINAL_Y)
 		oY += 0.5;
 
@@ -249,4 +279,5 @@ void main()
 		oCbCr += 0.5;
 #endif
 	}
+#endif
 }
