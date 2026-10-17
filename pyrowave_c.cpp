@@ -57,6 +57,12 @@ VkQueueGlobalPriority pyrowave_device_get_global_priority(pyrowave_device device
 	return device->device.get_device_features().global_compute_priority;
 }
 
+VkImageLayout pyrowave_device_get_attachment_layout(pyrowave_device device)
+{
+	return device->device.supports_synchronization2() ?
+	       VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+}
+
 pyrowave_result pyrowave_create_device_by_compat(
 		// If non-zero, needs to match VkPhysicalDeviceProperties::vendorID/deviceID.
 		// Risks picking the wrong device if there are multiple ICDs for the same GPU.
@@ -78,7 +84,8 @@ pyrowave_result pyrowave_create_device_by_compat(
 	dev->context.set_system_handles({});
 
 	VkApplicationInfo app_info = { VK_STRUCTURE_TYPE_APPLICATION_INFO };
-	app_info.apiVersion = VK_API_VERSION_1_2;
+	// Granite raises this to what the loader supports. The Android 10 loader stops at 1.1.
+	app_info.apiVersion = VK_API_VERSION_1_1;
 	app_info.pApplicationName = "pyrowave-c";
 	app_info.pEngineName = "Granite";
 	dev->context.set_application_info(&app_info);
@@ -111,8 +118,8 @@ pyrowave_result pyrowave_create_device_by_compat(
 	{
 		VkPhysicalDeviceProperties props = {};
 		vkGetPhysicalDeviceProperties(gpu, &props);
-		// Is this even possible these days?
-		if (props.apiVersion < VK_API_VERSION_1_2)
+		// Granite's minimum. 1.1 devices without synchronization2 use its Vulkan 1.0 sync fallback.
+		if (props.apiVersion < VK_API_VERSION_1_1)
 			continue;
 
 		VkPhysicalDeviceIDProperties ids = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };

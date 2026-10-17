@@ -171,6 +171,11 @@ PYROWAVE_PUBLIC_API pyrowave_result pyrowave_create_device_by_compat(
 // MEDIUM is the normal default.
 PYROWAVE_PUBLIC_API VkQueueGlobalPriority pyrowave_device_get_global_priority(pyrowave_device device);
 
+// Layout for VkImages the caller hands to the fragment path (pyrowave_image_view::layout
+// for color attachment outputs). VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL needs synchronization2.
+// Vulkan 1.1 devices without it use VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL.
+PYROWAVE_PUBLIC_API VkImageLayout pyrowave_device_get_attachment_layout(pyrowave_device device);
+
 // For performance debugging, reports GPU timestamps.
 PYROWAVE_PUBLIC_API void
 pyrowave_device_report_performance_stats(pyrowave_device device, pyrowave_message_cb cb, void *userdata, bool reset);
