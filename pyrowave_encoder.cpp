@@ -191,8 +191,11 @@ void Encoder::Impl::init_block_meta()
 	meta_buffer = device->create_buffer(info);
 	device->set_name(*meta_buffer, "meta-buffer");
 
-	// Worst case estimate.
-	info.size = aligned_width * aligned_height * 2;
+	// Worst case estimate, 2 bytes per coefficient sample: 4:2:0 has 1.5 samples per pixel,
+	// 4:4:4 has 3. Binary noise takes 1.24-1.36 bytes per sample unconstrained. wavelet_quant
+	// allocates from this buffer without a bound check, so an undersized buffer silently drops
+	// the last-quantized blocks (chroma first) on detailed frames.
+	info.size = aligned_width * aligned_height * (chroma == ChromaSubsampling::Chroma444 ? 6 : 3);
 	payload_data = device->create_buffer(info);
 	device->set_name(*payload_data, "payload-data");
 
