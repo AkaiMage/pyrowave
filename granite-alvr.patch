@@ -1,0 +1,830 @@
+diff --git a/vulkan/CMakeLists.txt b/vulkan/CMakeLists.txt
+index 1b108d34..827d0e72 100644
+--- a/vulkan/CMakeLists.txt
++++ b/vulkan/CMakeLists.txt
+@@ -31,6 +31,7 @@ add_granite_internal_lib(granite-vulkan
+         breadcrumbs.cpp breadcrumbs.hpp
+         pipeline_event.cpp pipeline_event.hpp
+         query_pool.cpp query_pool.hpp
++        legacy_sync.cpp legacy_sync.hpp
+         texture/texture_format.cpp texture/texture_format.hpp)
+ 
+ if (WIN32 AND GRANITE_VULKAN_DXGI_INTEROP)
+diff --git a/vulkan/breadcrumbs.cpp b/vulkan/breadcrumbs.cpp
+index 3c5bce3e..a4d1e5d3 100644
+--- a/vulkan/breadcrumbs.cpp
++++ b/vulkan/breadcrumbs.cpp
+@@ -24,6 +24,7 @@
+ #include "shader.hpp"
+ #include "device.hpp"
+ #include "timer.hpp"
++#include "legacy_sync.hpp"
+ #include <time.h>
+ #include <sstream>
+ #include <iomanip>
+@@ -259,7 +260,10 @@ void BreadcrumbsTracker::end(BufferMarkerHandle handle)
+ 	bar.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+ 	bar.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+ 	bar.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT;
+-	device->get_device_table().vkCmdPipelineBarrier2(cmd.cmd, &dep);
++	if (device->supports_synchronization2())
++		device->get_device_table().vkCmdPipelineBarrier2(cmd.cmd, &dep);
++	else
++		legacy_cmd_pipeline_barrier(device->get_device_table(), cmd.cmd, dep);
+ }
+ 
+ void BreadcrumbsTracker::report_command_list(FILE *file, CommandBuffer &cmd, uint32_t top_marker, uint32_t bottom_marker)
+diff --git a/vulkan/command_buffer.cpp b/vulkan/command_buffer.cpp
+index 9f2534de..d81bcf6b 100644
+--- a/vulkan/command_buffer.cpp
++++ b/vulkan/command_buffer.cpp
+@@ -29,6 +29,7 @@
+ #include "indirect_layout.hpp"
+ #include "timer.hpp"
+ #include "breadcrumbs.hpp"
++#include "legacy_sync.hpp"
+ #include <string.h>
+ 
+ using namespace Util;
+@@ -465,7 +466,10 @@ void CommandBuffer::barrier(const VkDependencyInfo &dep)
+ 	}
+ #endif
+ 
+-	table.vkCmdPipelineBarrier2(cmd, &dep);
++	if (device->supports_synchronization2())
++		table.vkCmdPipelineBarrier2(cmd, &dep);
++	else
++		legacy_cmd_pipeline_barrier(table, cmd, dep);
+ 	checkpoint_with_signal<CheckpointString>("barrier");
+ }
+ 
+@@ -2647,15 +2651,19 @@ void CommandBuffer::set_input_attachments(unsigned set, unsigned start_binding)
+ 		VK_ASSERT(view);
+ 		VK_ASSERT(view->get_image().get_create_info().usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
+ 
++		auto layout = ref.layout;
++		if (!device->supports_synchronization2())
++			layout = legacy_image_layout(layout, format_to_aspect_mask(view->get_image().get_format()));
++
+ 		if (view->get_cookie() == bindings.cookies[set][start_binding + i] &&
+-		    bindings.bindings[set][start_binding + i].image.fp.imageLayout == ref.layout)
++		    bindings.bindings[set][start_binding + i].image.fp.imageLayout == layout)
+ 		{
+ 			continue;
+ 		}
+ 
+ 		auto &b = bindings.bindings[set][start_binding + i];
+-		b.image.fp.imageLayout = ref.layout;
+-		b.image.integer.imageLayout = ref.layout;
++		b.image.fp.imageLayout = layout;
++		b.image.integer.imageLayout = layout;
+ 		b.image.fp.imageView = view->get_float_view().view;
+ 		b.image.integer.imageView = view->get_integer_view().view;
+ 
+@@ -2730,7 +2738,8 @@ void CommandBuffer::set_texture(unsigned set, unsigned binding, const ImageView
+ 	VK_ASSERT(view.get_image().get_create_info().usage & VK_IMAGE_USAGE_SAMPLED_BIT);
+ 	auto &fp = view.get_float_view();
+ 	auto &integer = view.get_integer_view();
+-	set_texture(set, binding, fp.view, integer.view, view.get_image().get_layout(VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL),
++	set_texture(set, binding, fp.view, integer.view,
++	            device->get_descriptor_image_layout(view.get_image(), VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL),
+ 	            fp.sampled, integer.sampled,
+ 	            view.get_cookie());
+ }
+@@ -2748,7 +2757,8 @@ void CommandBuffer::set_unorm_texture(unsigned set, unsigned binding, const Imag
+ 	auto &unorm_view = view.get_unorm_view();
+ 	VK_ASSERT(unorm_view.view != VK_NULL_HANDLE);
+ 	set_texture(set, binding,
+-				unorm_view.view, unorm_view.view, view.get_image().get_layout(VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL),
++				unorm_view.view, unorm_view.view,
++				device->get_descriptor_image_layout(view.get_image(), VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL),
+ 				unorm_view.sampled, unorm_view.sampled,
+ 				view.get_cookie() | COOKIE_BIT_UNORM);
+ }
+@@ -2759,7 +2769,8 @@ void CommandBuffer::set_srgb_texture(unsigned set, unsigned binding, const Image
+ 	auto &srgb_view = view.get_srgb_view();
+ 	VK_ASSERT(srgb_view.view != VK_NULL_HANDLE);
+ 	set_texture(set, binding,
+-	            srgb_view.view, srgb_view.view, view.get_image().get_layout(VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL),
++	            srgb_view.view, srgb_view.view,
++	            device->get_descriptor_image_layout(view.get_image(), VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL),
+ 	            srgb_view.sampled, srgb_view.sampled,
+ 	            view.get_cookie() | COOKIE_BIT_SRGB);
+ }
+@@ -4460,7 +4471,8 @@ void CommandBuffer::end()
+ 
+ void CommandBuffer::insert_label(const char *name, const float *color)
+ {
+-	if (!device->ext.supports_debug_utils || !vkCmdInsertDebugUtilsLabelEXT)
++	if (!device->ext.supports_debug_utils || !vkCmdInsertDebugUtilsLabelEXT ||
++	    device->get_workarounds().broken_debug_labels)
+ 		return;
+ 
+ 	VkDebugUtilsLabelEXT info = { VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT };
+@@ -4481,7 +4493,8 @@ void CommandBuffer::insert_label(const char *name, const float *color)
+ 
+ void CommandBuffer::begin_region(const char *name, const float *color)
+ {
+-	if (!device->ext.supports_debug_utils || !vkCmdBeginDebugUtilsLabelEXT)
++	if (!device->ext.supports_debug_utils || !vkCmdBeginDebugUtilsLabelEXT ||
++	    device->get_workarounds().broken_debug_labels)
+ 		return;
+ 
+ 	VkDebugUtilsLabelEXT info = { VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT };
+@@ -4502,7 +4515,8 @@ void CommandBuffer::begin_region(const char *name, const float *color)
+ 
+ void CommandBuffer::end_region()
+ {
+-	if (device->ext.supports_debug_utils && vkCmdEndDebugUtilsLabelEXT)
++	if (device->ext.supports_debug_utils && vkCmdEndDebugUtilsLabelEXT &&
++	    !device->get_workarounds().broken_debug_labels)
+ 		vkCmdEndDebugUtilsLabelEXT(cmd);
+ }
+ 
+diff --git a/vulkan/context.cpp b/vulkan/context.cpp
+index e76839bf..9a5200cd 100644
+--- a/vulkan/context.cpp
++++ b/vulkan/context.cpp
+@@ -1281,7 +1281,20 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
+ 			return false;
+ 		};
+ 
+-		if (family_index == queue_info.family_indices[QUEUE_INDEX_COMPUTE])
++		// The decode submission is the graphics queue. On Adreno that family aliases
++		// compute, but a separate compute family would leave the graphics queue at
++		// medium. Vulkan 1.4 fills global_prio_support; older drivers leave
++		// priorityCount at 0 unless VK_KHR_global_priority is queried, so an empty
++		// list still attempts HIGH and the creation fallback below drops to medium.
++		const bool priority_family =
++				family_index == queue_info.family_indices[QUEUE_INDEX_COMPUTE] ||
++				family_index == queue_info.family_indices[QUEUE_INDEX_GRAPHICS];
++		const bool priority_extension =
++				has_extension(VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME) ||
++				has_extension(VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME);
++		const bool can_request_priority =
++				ext.device_api_core_version >= VK_API_VERSION_1_4 || priority_extension;
++		if (priority_family)
+ 		{
+ 			if ((flags & CONTEXT_CREATION_ENABLE_COMPUTE_REALTIME_GLOBAL_PRIORITY_BIT) != 0 &&
+ 			    supports_prio(global_prio_support[family_index], VK_QUEUE_GLOBAL_PRIORITY_REALTIME))
+@@ -1293,6 +1306,18 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
+ 			{
+ 				global_prio_info.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_HIGH;
+ 			}
++			else if ((flags & CONTEXT_CREATION_ENABLE_COMPUTE_REALTIME_GLOBAL_PRIORITY_BIT) != 0 &&
++			         can_request_priority &&
++			         global_prio_support[family_index].priorityCount == 0)
++			{
++				global_prio_info.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_REALTIME;
++			}
++			else if ((flags & CONTEXT_CREATION_ENABLE_COMPUTE_HIGH_GLOBAL_PRIORITY_BIT) != 0 &&
++			         can_request_priority &&
++			         global_prio_support[family_index].priorityCount == 0)
++			{
++				global_prio_info.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_HIGH;
++			}
+ 
+ 			if (global_prio_info.globalPriority != VK_QUEUE_GLOBAL_PRIORITY_MEDIUM)
+ 			{
+@@ -1394,6 +1419,12 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
+ 	else
+ 		ext.supports_external = false;
+ 
++#if defined(__ANDROID__)
++	// Quest imports the decoded image as an AHardwareBuffer shared with GLES.
++	if (has_extension("VK_ANDROID_external_memory_android_hardware_buffer"))
++		enabled_extensions.push_back("VK_ANDROID_external_memory_android_hardware_buffer");
++#endif
++
+ 	if (ext.supports_external)
+ 	{
+ 		if (has_extension(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME))
+@@ -1634,8 +1665,9 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
+ 		}
+ 		else
+ 		{
+-			LOGE("KHR_synchronization2 is not supported. This is a hard requirement for Granite.\n");
+-			return false;
++			// Vulkan 1.1 drivers on Android 10 (Adreno 650 on the Pico 4) lack it.
++			// Device translates sync2 commands to Vulkan 1.0 via legacy_sync.hpp.
++			LOGW("KHR_synchronization2 is not supported. Falling back to Vulkan 1.0 synchronization.\n");
+ 		}
+ 	}
+ 
+@@ -1666,6 +1698,18 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
+ 		}
+ 	}
+ 
++	// Global priority is core in Vulkan 1.4. Older loaders expose the same struct
++	// as a device extension, and reject the pNext unless that extension is enabled.
++	if ((flags & (CONTEXT_CREATION_ENABLE_COMPUTE_REALTIME_GLOBAL_PRIORITY_BIT |
++	              CONTEXT_CREATION_ENABLE_COMPUTE_HIGH_GLOBAL_PRIORITY_BIT)) != 0 &&
++	    ext.device_api_core_version < VK_API_VERSION_1_4)
++	{
++		if (has_extension(VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME))
++			enabled_extensions.push_back(VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME);
++		else if (has_extension(VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME))
++			enabled_extensions.push_back(VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME);
++	}
++
+ 	if (has_extension(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME))
+ 	{
+ 		enabled_extensions.push_back(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
+@@ -2308,6 +2352,20 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
+ 				vr = vkCreateDevice(gpu, &device_info, nullptr, &device);
+ 			}
+ 
++			// A driver that does not implement the struct fails every attempt while
++			// the pNext is still attached, including the medium retry above.
++			if (vr != VK_SUCCESS)
++			{
++				for (auto &queue_info_retry : queue_infos)
++				{
++					if (queue_info_retry.pNext == &global_prio_info)
++						queue_info_retry.pNext = global_prio_info.pNext;
++				}
++				device = VK_NULL_HANDLE;
++				global_prio_info.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM;
++				vr = vkCreateDevice(gpu, &device_info, nullptr, &device);
++			}
++
+ 			if (vr != VK_SUCCESS)
+ 			{
+ 				device = VK_NULL_HANDLE;
+diff --git a/vulkan/descriptor_set.cpp b/vulkan/descriptor_set.cpp
+index 31345d2e..666efa70 100644
+--- a/vulkan/descriptor_set.cpp
++++ b/vulkan/descriptor_set.cpp
+@@ -536,7 +536,8 @@ void BindlessDescriptorPool::push_texture(const ImageView &view)
+ 	if (!desc_pool)
+ 		push_texture(view.get_float_view().sampled.ptr);
+ 	else
+-		push_texture(view.get_float_view().view, view.get_image().get_layout(VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL));
++		push_texture(view.get_float_view().view,
++		             device->get_descriptor_image_layout(view.get_image(), VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL));
+ }
+ 
+ void BindlessDescriptorPool::push_texture_unorm(const ImageView &view)
+@@ -544,7 +545,8 @@ void BindlessDescriptorPool::push_texture_unorm(const ImageView &view)
+ 	if (!desc_pool)
+ 		push_texture(view.get_unorm_view().sampled.ptr);
+ 	else
+-		push_texture(view.get_unorm_view().view, view.get_image().get_layout(VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL));
++		push_texture(view.get_unorm_view().view,
++		             device->get_descriptor_image_layout(view.get_image(), VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL));
+ }
+ 
+ void BindlessDescriptorPool::push_texture_srgb(const ImageView &view)
+@@ -552,7 +554,8 @@ void BindlessDescriptorPool::push_texture_srgb(const ImageView &view)
+ 	if (!desc_pool)
+ 		push_texture(view.get_srgb_view().sampled.ptr);
+ 	else
+-		push_texture(view.get_srgb_view().view, view.get_image().get_layout(VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL));
++		push_texture(view.get_srgb_view().view,
++		             device->get_descriptor_image_layout(view.get_image(), VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL));
+ }
+ 
+ void BindlessDescriptorPool::push_texture(VkImageView view, VkImageLayout layout)
+diff --git a/vulkan/device.cpp b/vulkan/device.cpp
+index 11aeadbd..e340b746 100644
+--- a/vulkan/device.cpp
++++ b/vulkan/device.cpp
+@@ -29,6 +29,7 @@
+ #include "timeline_trace_file.hpp"
+ #include "type_to_string.hpp"
+ #include "quirks.hpp"
++#include "legacy_sync.hpp"
+ #include "timer.hpp"
+ #include <algorithm>
+ #include <string.h>
+@@ -891,6 +892,20 @@ void Device::init_workarounds()
+ 		workarounds.emulate_event_as_pipeline_barrier = true;
+ 	}
+ 
++	// vkCmdSetEvent2 and vkCmdWaitEvents2 need synchronization2.
++	if (!supports_synchronization2())
++		workarounds.emulate_event_as_pipeline_barrier = true;
++
++	// The Vulkan 1.1 Adreno driver on Android 10 (Adreno 650 on the Pico 4, driver
++	// built 10/31/22) segfaults in vkCmdEndDebugUtilsLabelEXT when the region holds a
++	// compute dispatch. A label pair with no work in between does not crash. Quest
++	// drivers expose synchronization2 and are not affected.
++	if (ext.driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY && !supports_synchronization2())
++	{
++		LOGW("Workaround applied: Disabling debug labels.\n");
++		workarounds.broken_debug_labels = true;
++	}
++
+ 	// For whatever ridiculous reason, pipeline cache control causes GPU hangs on Pascal cards in parallel-rdp.
+ 	// Use mesh shaders as the sentinel to check for that.
+ 	if (ext.driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY &&
+@@ -1762,6 +1777,8 @@ void Device::emit_queue_signals(Helper::BatchComposer &composer,
+ 
+ VkResult Device::queue_submit(VkQueue queue, uint32_t count, const VkSubmitInfo2 *submits, VkFence fence)
+ {
++	if (!supports_synchronization2())
++		return legacy_queue_submit(*table, queue, count, submits, fence);
+ 	return table->vkQueueSubmit2(queue, count, submits, fence);
+ }
+ 
+@@ -5815,6 +5832,19 @@ const VolkDeviceTable &Device::get_device_table() const
+ 	return *table;
+ }
+ 
++bool Device::supports_synchronization2() const
++{
++	return ext.vk13_features.synchronization2 != VK_FALSE;
++}
++
++VkImageLayout Device::get_descriptor_image_layout(const Image &image, VkImageLayout optimal) const
++{
++	auto layout = image.get_layout(optimal);
++	if (supports_synchronization2())
++		return layout;
++	return legacy_image_layout(layout, format_to_aspect_mask(image.get_format()));
++}
++
+ #ifndef GRANITE_RENDERDOC_CAPTURE
+ bool Device::init_renderdoc_capture()
+ {
+diff --git a/vulkan/device.hpp b/vulkan/device.hpp
+index 3b856be6..407b3b04 100644
+--- a/vulkan/device.hpp
++++ b/vulkan/device.hpp
+@@ -252,6 +252,12 @@ public:
+ 	void init_external_swapchain(const std::vector<ImageHandle> &swapchain_images);
+ 	void init_frame_contexts(unsigned count);
+ 	const VolkDeviceTable &get_device_table() const;
++	// False on Vulkan 1.1 devices without VK_KHR_synchronization2. Sync2 commands
++	// then go through legacy_sync.hpp.
++	bool supports_synchronization2() const;
++	// Layout to write into image descriptors. Translates the format-agnostic sync2
++	// layouts when synchronization2 is not available.
++	VkImageLayout get_descriptor_image_layout(const Image &image, VkImageLayout optimal) const;
+ 
+ 	// Profiling
+ 	bool init_performance_counters(CommandBuffer::Type type, const std::vector<std::string> &names);
+diff --git a/vulkan/legacy_sync.cpp b/vulkan/legacy_sync.cpp
+new file mode 100644
+index 00000000..7889eb56
+--- /dev/null
++++ b/vulkan/legacy_sync.cpp
+@@ -0,0 +1,334 @@
++/* Copyright (c) 2017-2026 Hans-Kristian Arntzen
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining
++ * a copy of this software and associated documentation files (the
++ * "Software"), to deal in the Software without restriction, including
++ * without limitation the rights to use, copy, modify, merge, publish,
++ * distribute, sublicense, and/or sell copies of the Software, and to
++ * permit persons to whom the Software is furnished to do so, subject to
++ * the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be
++ * included in all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
++ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
++ * IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
++ * CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
++ * TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
++ * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
++ */
++
++#include "legacy_sync.hpp"
++#include "format.hpp"
++#include "small_vector.hpp"
++
++namespace Vulkan
++{
++// Every Vulkan 1.0 stage bit, core and extension, sits below bit 26. Sync2-only
++// stages in the low word (video, acceleration structure copy, ...) start there.
++static constexpr VkPipelineStageFlags2 legacy_stage_mask = (VkPipelineStageFlags2(1) << 26) - 1;
++
++static VkPipelineStageFlags legacy_stages(VkPipelineStageFlags2 stages, VkPipelineStageFlags none_stage)
++{
++	constexpr VkPipelineStageFlags2 transfer_stages =
++			VK_PIPELINE_STAGE_2_COPY_BIT |
++			VK_PIPELINE_STAGE_2_RESOLVE_BIT |
++			VK_PIPELINE_STAGE_2_BLIT_BIT |
++			VK_PIPELINE_STAGE_2_CLEAR_BIT |
++			VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR;
++	constexpr VkPipelineStageFlags2 vertex_input_stages =
++			VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
++			VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT;
++
++	auto legacy = VkPipelineStageFlags(stages & legacy_stage_mask);
++	if (stages & transfer_stages)
++		legacy |= VK_PIPELINE_STAGE_TRANSFER_BIT;
++	if (stages & vertex_input_stages)
++		legacy |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
++	// Which pre-raster stages exist depends on enabled features. ALL_GRAPHICS covers them.
++	if (stages & VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT)
++		legacy |= VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
++
++	constexpr VkPipelineStageFlags2 translated = legacy_stage_mask | transfer_stages | vertex_input_stages |
++	                                             VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT;
++	if (stages & ~translated)
++		legacy |= VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
++
++	// NONE is only legal with synchronization2.
++	return legacy ? legacy : none_stage;
++}
++
++static VkPipelineStageFlags legacy_src_stages(VkPipelineStageFlags2 stages)
++{
++	return legacy_stages(stages, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
++}
++
++static VkPipelineStageFlags legacy_dst_stages(VkPipelineStageFlags2 stages)
++{
++	return legacy_stages(stages, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
++}
++
++static VkAccessFlags legacy_access(VkAccessFlags2 access)
++{
++	constexpr VkAccessFlags2 shader_reads =
++			VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
++			VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
++	constexpr VkAccessFlags2 high_word = ~VkAccessFlags2(0xffffffffu);
++
++	auto legacy = VkAccessFlags(access & 0xffffffffu);
++	if (access & shader_reads)
++		legacy |= VK_ACCESS_SHADER_READ_BIT;
++	if (access & VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)
++		legacy |= VK_ACCESS_SHADER_WRITE_BIT;
++	// Other sync2-only accesses have no Vulkan 1.0 bit. Over-synchronize them.
++	if (access & high_word & ~(shader_reads | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT))
++		legacy |= VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
++	return legacy;
++}
++
++VkImageLayout legacy_image_layout(VkImageLayout layout, VkImageAspectFlags aspect)
++{
++	const bool depth_stencil = (aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
++	switch (layout)
++	{
++	case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
++		return depth_stencil ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
++	case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL:
++		return depth_stencil ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++	default:
++		return layout;
++	}
++}
++
++void legacy_cmd_pipeline_barrier(const VolkDeviceTable &table, VkCommandBuffer cmd, const VkDependencyInfo &dep)
++{
++	// Vulkan 1.0 has one stage pair per call. The union of every barrier's
++	// stages is a superset of each individual dependency.
++	VkPipelineStageFlags2 src_stages = 0;
++	VkPipelineStageFlags2 dst_stages = 0;
++
++	Util::SmallVector<VkMemoryBarrier> memory;
++	memory.resize(dep.memoryBarrierCount);
++	for (uint32_t i = 0; i < dep.memoryBarrierCount; i++)
++	{
++		auto &in = dep.pMemoryBarriers[i];
++		auto &out = memory[i];
++		out = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
++		out.srcAccessMask = legacy_access(in.srcAccessMask);
++		out.dstAccessMask = legacy_access(in.dstAccessMask);
++		src_stages |= in.srcStageMask;
++		dst_stages |= in.dstStageMask;
++	}
++
++	Util::SmallVector<VkBufferMemoryBarrier> buffers;
++	buffers.resize(dep.bufferMemoryBarrierCount);
++	for (uint32_t i = 0; i < dep.bufferMemoryBarrierCount; i++)
++	{
++		auto &in = dep.pBufferMemoryBarriers[i];
++		auto &out = buffers[i];
++		out = { VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER };
++		out.srcAccessMask = legacy_access(in.srcAccessMask);
++		out.dstAccessMask = legacy_access(in.dstAccessMask);
++		out.srcQueueFamilyIndex = in.srcQueueFamilyIndex;
++		out.dstQueueFamilyIndex = in.dstQueueFamilyIndex;
++		out.buffer = in.buffer;
++		out.offset = in.offset;
++		out.size = in.size;
++		src_stages |= in.srcStageMask;
++		dst_stages |= in.dstStageMask;
++	}
++
++	Util::SmallVector<VkImageMemoryBarrier> images;
++	images.resize(dep.imageMemoryBarrierCount);
++	for (uint32_t i = 0; i < dep.imageMemoryBarrierCount; i++)
++	{
++		auto &in = dep.pImageMemoryBarriers[i];
++		auto &out = images[i];
++		out = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
++		out.srcAccessMask = legacy_access(in.srcAccessMask);
++		out.dstAccessMask = legacy_access(in.dstAccessMask);
++		out.oldLayout = legacy_image_layout(in.oldLayout, in.subresourceRange.aspectMask);
++		out.newLayout = legacy_image_layout(in.newLayout, in.subresourceRange.aspectMask);
++		out.srcQueueFamilyIndex = in.srcQueueFamilyIndex;
++		out.dstQueueFamilyIndex = in.dstQueueFamilyIndex;
++		out.image = in.image;
++		out.subresourceRange = in.subresourceRange;
++		src_stages |= in.srcStageMask;
++		dst_stages |= in.dstStageMask;
++	}
++
++	table.vkCmdPipelineBarrier(cmd, legacy_src_stages(src_stages), legacy_dst_stages(dst_stages),
++	                           dep.dependencyFlags,
++	                           dep.memoryBarrierCount, memory.data(),
++	                           dep.bufferMemoryBarrierCount, buffers.data(),
++	                           dep.imageMemoryBarrierCount, images.data());
++}
++
++void legacy_cmd_write_timestamp(const VolkDeviceTable &table, VkCommandBuffer cmd, VkPipelineStageFlags2 stage,
++                                VkQueryPool pool, uint32_t query)
++{
++	// vkCmdWriteTimestamp takes exactly one stage bit. A translated multi-bit
++	// mask (COPY -> TRANSFER stays single, PRE_RASTER does not) waits for everything.
++	VkPipelineStageFlags legacy = legacy_src_stages(stage);
++	if ((legacy & (legacy - 1)) != 0)
++		legacy = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
++	table.vkCmdWriteTimestamp(cmd, VkPipelineStageFlagBits(legacy), pool, query);
++}
++
++VkResult legacy_queue_submit(const VolkDeviceTable &table, VkQueue queue, uint32_t count,
++                             const VkSubmitInfo2 *submits, VkFence fence)
++{
++	size_t wait_count = 0;
++	size_t cmd_count = 0;
++	size_t signal_count = 0;
++	for (uint32_t i = 0; i < count; i++)
++	{
++		wait_count += submits[i].waitSemaphoreInfoCount;
++		cmd_count += submits[i].commandBufferInfoCount;
++		signal_count += submits[i].signalSemaphoreInfoCount;
++	}
++
++	// Sized up front. The submit infos point into these arrays.
++	Util::SmallVector<VkSubmitInfo> infos;
++	infos.resize(count);
++	Util::SmallVector<VkTimelineSemaphoreSubmitInfo> timelines;
++	timelines.resize(count);
++	Util::SmallVector<VkSemaphore> wait_semaphores;
++	wait_semaphores.resize(wait_count);
++	Util::SmallVector<VkPipelineStageFlags> wait_stages;
++	wait_stages.resize(wait_count);
++	Util::SmallVector<uint64_t> wait_values;
++	wait_values.resize(wait_count);
++	Util::SmallVector<VkCommandBuffer> cmds;
++	cmds.resize(cmd_count);
++	Util::SmallVector<VkSemaphore> signal_semaphores;
++	signal_semaphores.resize(signal_count);
++	Util::SmallVector<uint64_t> signal_values;
++	signal_values.resize(signal_count);
++
++	size_t wait_offset = 0;
++	size_t cmd_offset = 0;
++	size_t signal_offset = 0;
++	for (uint32_t i = 0; i < count; i++)
++	{
++		auto &in = submits[i];
++		auto &out = infos[i];
++		out = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
++		bool has_timeline_value = false;
++
++		for (uint32_t j = 0; j < in.waitSemaphoreInfoCount; j++)
++		{
++			auto &sem = in.pWaitSemaphoreInfos[j];
++			wait_semaphores[wait_offset + j] = sem.semaphore;
++			wait_stages[wait_offset + j] = legacy_dst_stages(sem.stageMask);
++			wait_values[wait_offset + j] = sem.value;
++			has_timeline_value |= sem.value != 0;
++		}
++
++		for (uint32_t j = 0; j < in.commandBufferInfoCount; j++)
++			cmds[cmd_offset + j] = in.pCommandBufferInfos[j].commandBuffer;
++
++		for (uint32_t j = 0; j < in.signalSemaphoreInfoCount; j++)
++		{
++			auto &sem = in.pSignalSemaphoreInfos[j];
++			signal_semaphores[signal_offset + j] = sem.semaphore;
++			signal_values[signal_offset + j] = sem.value;
++			has_timeline_value |= sem.value != 0;
++		}
++
++		out.waitSemaphoreCount = in.waitSemaphoreInfoCount;
++		out.pWaitSemaphores = wait_semaphores.data() + wait_offset;
++		out.pWaitDstStageMask = wait_stages.data() + wait_offset;
++		out.commandBufferCount = in.commandBufferInfoCount;
++		out.pCommandBuffers = cmds.data() + cmd_offset;
++		out.signalSemaphoreCount = in.signalSemaphoreInfoCount;
++		out.pSignalSemaphores = signal_semaphores.data() + signal_offset;
++
++		// Binary semaphores ignore these values. Only chain them when a timeline is involved.
++		if (has_timeline_value)
++		{
++			auto &timeline = timelines[i];
++			timeline = { VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
++			timeline.waitSemaphoreValueCount = in.waitSemaphoreInfoCount;
++			timeline.pWaitSemaphoreValues = wait_values.data() + wait_offset;
++			timeline.signalSemaphoreValueCount = in.signalSemaphoreInfoCount;
++			timeline.pSignalSemaphoreValues = signal_values.data() + signal_offset;
++			out.pNext = &timeline;
++		}
++
++		wait_offset += in.waitSemaphoreInfoCount;
++		cmd_offset += in.commandBufferInfoCount;
++		signal_offset += in.signalSemaphoreInfoCount;
++	}
++
++	return table.vkQueueSubmit(queue, count, infos.data(), fence);
++}
++
++VkResult legacy_create_render_pass2(const VolkDeviceTable &table, VkDevice device,
++                                    const VkRenderPassCreateInfo2 &info, VkRenderPass *render_pass)
++{
++	Util::SmallVector<VkAttachmentDescription2> attachments(info.pAttachments,
++	                                                        info.pAttachments + info.attachmentCount);
++	for (auto &att : attachments)
++	{
++		auto aspect = format_to_aspect_mask(att.format);
++		att.initialLayout = legacy_image_layout(att.initialLayout, aspect);
++		att.finalLayout = legacy_image_layout(att.finalLayout, aspect);
++	}
++
++	size_t reference_count = 0;
++	for (uint32_t i = 0; i < info.subpassCount; i++)
++	{
++		auto &subpass = info.pSubpasses[i];
++		reference_count += subpass.inputAttachmentCount + subpass.colorAttachmentCount +
++		                   (subpass.pResolveAttachments ? subpass.colorAttachmentCount : 0) +
++		                   (subpass.pDepthStencilAttachment ? 1 : 0);
++	}
++
++	// Sized up front. The subpasses point into this array.
++	Util::SmallVector<VkAttachmentReference2> references;
++	references.resize(reference_count);
++	size_t reference_offset = 0;
++	auto translate_references = [&](const VkAttachmentReference2 *in, uint32_t count) -> const VkAttachmentReference2 * {
++		if (!in)
++			return nullptr;
++		auto *out = references.data() + reference_offset;
++		for (uint32_t i = 0; i < count; i++)
++		{
++			out[i] = in[i];
++			if (in[i].attachment != VK_ATTACHMENT_UNUSED)
++			{
++				out[i].layout = legacy_image_layout(
++						in[i].layout, format_to_aspect_mask(info.pAttachments[in[i].attachment].format));
++			}
++		}
++		reference_offset += count;
++		return out;
++	};
++
++	Util::SmallVector<VkSubpassDescription2> subpasses(info.pSubpasses, info.pSubpasses + info.subpassCount);
++	for (auto &subpass : subpasses)
++	{
++		subpass.pInputAttachments = translate_references(subpass.pInputAttachments, subpass.inputAttachmentCount);
++		subpass.pColorAttachments = translate_references(subpass.pColorAttachments, subpass.colorAttachmentCount);
++		subpass.pResolveAttachments = translate_references(subpass.pResolveAttachments, subpass.colorAttachmentCount);
++		subpass.pDepthStencilAttachment = translate_references(subpass.pDepthStencilAttachment, 1);
++	}
++
++	Util::SmallVector<VkSubpassDependency2> dependencies(info.pDependencies,
++	                                                     info.pDependencies + info.dependencyCount);
++	for (auto &dep : dependencies)
++	{
++		dep.srcStageMask = legacy_src_stages(dep.srcStageMask);
++		dep.dstStageMask = legacy_dst_stages(dep.dstStageMask);
++	}
++
++	auto legacy_info = info;
++	legacy_info.pAttachments = attachments.data();
++	legacy_info.pSubpasses = subpasses.data();
++	legacy_info.pDependencies = dependencies.data();
++	return table.vkCreateRenderPass2(device, &legacy_info, nullptr, render_pass);
++}
++}
+diff --git a/vulkan/legacy_sync.hpp b/vulkan/legacy_sync.hpp
+new file mode 100644
+index 00000000..fa77698a
+--- /dev/null
++++ b/vulkan/legacy_sync.hpp
+@@ -0,0 +1,47 @@
++/* Copyright (c) 2017-2026 Hans-Kristian Arntzen
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining
++ * a copy of this software and associated documentation files (the
++ * "Software"), to deal in the Software without restriction, including
++ * without limitation the rights to use, copy, modify, merge, publish,
++ * distribute, sublicense, and/or sell copies of the Software, and to
++ * permit persons to whom the Software is furnished to do so, subject to
++ * the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be
++ * included in all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
++ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
++ * IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
++ * CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
++ * TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
++ * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
++ */
++
++#pragma once
++
++#include "vulkan_headers.hpp"
++
++// Vulkan 1.1 devices without VK_KHR_synchronization2 (Android 10 Adreno drivers,
++// such as the Pico 4) still run Granite. Granite records sync2 structures
++// everywhere; these translate them to the Vulkan 1.0 entry points at the API boundary.
++// They are only called when the device did not enable synchronization2.
++namespace Vulkan
++{
++// ATTACHMENT_OPTIMAL and READ_ONLY_OPTIMAL are sync2 layouts. Picks the
++// format-specific layout from the aspect. Other layouts pass through.
++VkImageLayout legacy_image_layout(VkImageLayout layout, VkImageAspectFlags aspect);
++
++void legacy_cmd_pipeline_barrier(const VolkDeviceTable &table, VkCommandBuffer cmd, const VkDependencyInfo &dep);
++
++void legacy_cmd_write_timestamp(const VolkDeviceTable &table, VkCommandBuffer cmd, VkPipelineStageFlags2 stage,
++                                VkQueryPool pool, uint32_t query);
++
++VkResult legacy_queue_submit(const VolkDeviceTable &table, VkQueue queue, uint32_t count,
++                             const VkSubmitInfo2 *submits, VkFence fence);
++
++VkResult legacy_create_render_pass2(const VolkDeviceTable &table, VkDevice device,
++                                    const VkRenderPassCreateInfo2 &info, VkRenderPass *render_pass);
++}
+diff --git a/vulkan/query_pool.cpp b/vulkan/query_pool.cpp
+index 083c6e85..739290d4 100644
+--- a/vulkan/query_pool.cpp
++++ b/vulkan/query_pool.cpp
+@@ -22,6 +22,7 @@
+ 
+ #include "query_pool.hpp"
+ #include "device.hpp"
++#include "legacy_sync.hpp"
+ #include <utility>
+ 
+ namespace Vulkan
+@@ -407,7 +408,10 @@ QueryPoolHandle QueryPool::write_timestamp(VkCommandBuffer cmd, VkPipelineStageF
+ 	VK_ASSERT((stage & (stage - 1)) == 0);
+ 
+ 	auto handle = allocate_query(cmd);
+-	table.vkCmdWriteTimestamp2(cmd, stage, handle->get_query_pool(), handle->get_query_pool_index());
++	if (device->supports_synchronization2())
++		table.vkCmdWriteTimestamp2(cmd, stage, handle->get_query_pool(), handle->get_query_pool_index());
++	else
++		legacy_cmd_write_timestamp(table, cmd, stage, handle->get_query_pool(), handle->get_query_pool_index());
+ 	return handle;
+ }
+ 
+diff --git a/vulkan/quirks.hpp b/vulkan/quirks.hpp
+index fd5708c9..a318abd6 100644
+--- a/vulkan/quirks.hpp
++++ b/vulkan/quirks.hpp
+@@ -46,5 +46,6 @@ struct ImplementationWorkarounds
+ 	bool broken_pipeline_cache_control = false;
+ 	bool force_host_cached = false;
+ 	bool broken_present_fence = false;
++	bool broken_debug_labels = false;
+ };
+ }
+diff --git a/vulkan/render_pass.cpp b/vulkan/render_pass.cpp
+index c158bb0b..042d4c55 100644
+--- a/vulkan/render_pass.cpp
++++ b/vulkan/render_pass.cpp
+@@ -25,6 +25,7 @@
+ #include "stack_allocator.hpp"
+ #include "device.hpp"
+ #include "quirks.hpp"
++#include "legacy_sync.hpp"
+ #include <utility>
+ #include <cstring>
+ 
+@@ -105,7 +106,10 @@ RenderPass::RenderPass(Hash hash, Device *device_, const VkRenderPassCreateInfo2
+ #ifdef VULKAN_DEBUG
+ 	LOGI("Creating render pass.\n");
+ #endif
+-	if (table.vkCreateRenderPass2(device->get_device(), &create_info, nullptr, &render_pass) != VK_SUCCESS)
++	auto result = device->supports_synchronization2() ?
++	              table.vkCreateRenderPass2(device->get_device(), &create_info, nullptr, &render_pass) :
++	              legacy_create_render_pass2(table, device->get_device(), create_info, &render_pass);
++	if (result != VK_SUCCESS)
+ 		LOGE("Failed to create render pass.");
+ 
+ #ifdef GRANITE_VULKAN_FOSSILIZE
+@@ -829,7 +833,10 @@ RenderPass::RenderPass(Hash hash, Device *device_, const RenderPassInfo &info)
+ 	LOGI("Creating render pass.\n");
+ #endif
+ 	auto &table = device->get_device_table();
+-	if (table.vkCreateRenderPass2(device->get_device(), &rp_info, nullptr, &render_pass) != VK_SUCCESS)
++	auto result = device->supports_synchronization2() ?
++	              table.vkCreateRenderPass2(device->get_device(), &rp_info, nullptr, &render_pass) :
++	              legacy_create_render_pass2(table, device->get_device(), rp_info, &render_pass);
++	if (result != VK_SUCCESS)
+ 		LOGE("Failed to create render pass.");
+ 
+ #ifdef GRANITE_VULKAN_FOSSILIZE
