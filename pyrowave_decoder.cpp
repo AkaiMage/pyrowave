@@ -50,7 +50,7 @@ struct Decoder::Impl final : public WaveletBuffers
 	bool decoded_frame_for_current_sequence = false;
 
 	bool push_packet(const void *data, size_t size);
-	bool decode(CommandBuffer &cmd, const ViewBuffers &views);
+	bool decode(CommandBuffer &cmd, const ViewBuffers &views, bool record_timestamps, bool allow_direct_upload);
 	bool decode_is_ready(bool allow_partial_frame) const;
 	bool decode_is_ready(bool allow_partial_frame, int pristine_bands, float received_ratio,
 	                     const uint32_t *active_block_mask, size_t word_count) const;
@@ -58,16 +58,22 @@ struct Decoder::Impl final : public WaveletBuffers
 
 	bool decode_packet(const BitstreamHeader *header);
 
-	bool dequant(CommandBuffer &cmd);
-	bool idwt(CommandBuffer &cmd, const ViewBuffers &views);
-	bool idwt_fragment(CommandBuffer &cmd, const ViewBuffers &views);
+	bool dequant(CommandBuffer &cmd, bool record_timestamps);
+	bool idwt(CommandBuffer &cmd, const ViewBuffers &views, bool record_timestamps);
+	bool idwt_fragment(CommandBuffer &cmd, const ViewBuffers &views, bool record_timestamps);
 	// Final 4:4:4 pass that writes RGBA instead of three R8 planes.
 	Program *fused_rgb = nullptr;
+	Program *frag_prog_luma = nullptr;
+	Program *frag_vert_prog_chroma = nullptr;
+	Program *frag_horiz_prog_chroma = nullptr;
+	bool debug_labels = false;
+	bool logged_direct_upload = false;
 	Program *request_fused_rgb_program();
 	void init_block_meta() override;
 	void clear();
 
-	void upload_payload(CommandBuffer &cmd);
+	// Returns true when payload was uploaded directly via host-mapped memory (no staging copy).
+	bool upload_payload(CommandBuffer &cmd, bool allow_direct_upload);
 
 	void check_linear_texture_support();
 };
@@ -81,7 +87,7 @@ Decoder::~Decoder()
 {
 }
 
-void Decoder::Impl::upload_payload(CommandBuffer &cmd)
+bool Decoder::Impl::upload_payload(CommandBuffer &cmd, bool allow_direct_upload)
 {
 	VkDeviceSize required_size = payload_data_cpu.size() * sizeof(uint32_t);
 
@@ -142,8 +148,21 @@ void Decoder::Impl::upload_payload(CommandBuffer &cmd)
 		need_image_transition = false;
 	}
 
-	if (!payload_data_cpu.empty())
-		memcpy(cmd.update_buffer(*payload_data, 0, required_size), payload_data_cpu.data(), required_size);
+	if (payload_data_cpu.empty())
+		return true;
+
+	if (allow_direct_upload)
+	{
+		if (void *mapped = device->map_host_buffer(*payload_data, MEMORY_ACCESS_WRITE_BIT, 0, required_size))
+		{
+			memcpy(mapped, payload_data_cpu.data(), required_size);
+			device->unmap_host_buffer(*payload_data, MEMORY_ACCESS_WRITE_BIT, 0, required_size);
+			return true;
+		}
+	}
+
+	memcpy(cmd.update_buffer(*payload_data, 0, required_size), payload_data_cpu.data(), required_size);
+	return false;
 }
 
 bool Decoder::Impl::decode_packet(const BitstreamHeader *header)
@@ -300,7 +319,7 @@ void Decoder::Impl::init_block_meta()
 	payload_data_cpu.reserve(1024 * 1024);
 }
 
-bool Decoder::Impl::dequant(CommandBuffer &cmd)
+bool Decoder::Impl::dequant(CommandBuffer &cmd, bool record_timestamps)
 {
 	DequantizerPushData push = {};
 
@@ -328,8 +347,11 @@ bool Decoder::Impl::dequant(CommandBuffer &cmd)
 	else
 		cmd.set_program(shaders.wavelet_dequant[0]);
 
-	cmd.begin_region("DWT dequant");
-	auto start_dequant = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+	if (debug_labels)
+		cmd.begin_region("DWT dequant");
+	QueryPoolHandle start_dequant;
+	if (record_timestamps)
+		start_dequant = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
 	cmd.image_barrier(*wavelet_img_high_res, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
 	                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
@@ -344,50 +366,58 @@ bool Decoder::Impl::dequant(CommandBuffer &cmd)
 		                  VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 	}
 
+	// Bindings 1..4 are invariant across all levels, components, and bands.
+	cmd.set_storage_buffer(0, 1, *dequant_offset_buffer);
+	if (payload_r8_image && payload_r16_image && payload_r32_image)
+	{
+		cmd.set_texture(0, 2, payload_r32_image->get_view());
+		cmd.set_texture(0, 3, payload_r16_image->get_view());
+		cmd.set_texture(0, 4, payload_r8_image->get_view());
+	}
+	else if (use_readonly_texel_buffer)
+	{
+		cmd.set_buffer_view(0, 2, *payload_u32_view);
+		cmd.set_buffer_view(0, 3, *payload_u16_view);
+		cmd.set_buffer_view(0, 4, *payload_u8_view);
+	}
+	else
+		cmd.set_storage_buffer(0, 2, *payload_data);
+
 	// De-quantize
 	for (int level = 0; level < DecompositionLevels; level++)
 	{
+		push.resolution.x = wavelet_img_high_res->get_width(level);
+		push.resolution.y = wavelet_img_high_res->get_height(level);
+		const uint32_t groups_x = (push.resolution.x + 31) / 32;
+		const uint32_t groups_y = (push.resolution.y + 31) / 32;
+
 		for (int component = 0; component < NumComponents; component++)
 		{
 			// Ignore top-level CbCr when doing 420 subsampling.
 			if (level == 0 && component != 0 && chroma == ChromaSubsampling::Chroma420)
 				continue;
 
-			char label[128];
-			snprintf(label, sizeof(label), "level %d - component %d", level, component);
-			cmd.begin_region(label);
+			if (debug_labels)
+			{
+				char label[128];
+				snprintf(label, sizeof(label), "level %d - component %d", level, component);
+				cmd.begin_region(label);
+			}
+
+			cmd.set_storage_texture(0, 0, *component_layer_views[component][level]);
 
 			for (int band = (level == DecompositionLevels - 1 ? 0 : 1); band < 4; band++)
 			{
-				push.resolution.x = wavelet_img_high_res->get_width(level);
-				push.resolution.y = wavelet_img_high_res->get_height(level);
 				push.output_layer = band;
 				push.block_offset_32x32 = block_meta[component][level][band].block_offset_32x32;
 				push.block_stride_32x32 = block_meta[component][level][band].block_stride_32x32;
 				cmd.push_constants(&push, 0, sizeof(push));
 
-				cmd.set_storage_texture(0, 0, *component_layer_views[component][level]);
-				cmd.set_storage_buffer(0, 1, *dequant_offset_buffer);
-
-				if (payload_r8_image && payload_r16_image && payload_r32_image)
-				{
-					cmd.set_texture(0, 2, payload_r32_image->get_view());
-					cmd.set_texture(0, 3, payload_r16_image->get_view());
-					cmd.set_texture(0, 4, payload_r8_image->get_view());
-				}
-				else if (use_readonly_texel_buffer)
-				{
-					cmd.set_buffer_view(0, 2, *payload_u32_view);
-					cmd.set_buffer_view(0, 3, *payload_u16_view);
-					cmd.set_buffer_view(0, 4, *payload_u8_view);
-				}
-				else
-					cmd.set_storage_buffer(0, 2, *payload_data);
-
-				cmd.dispatch((push.resolution.x + 31) / 32, (push.resolution.y + 31) / 32, 1);
+				cmd.dispatch(groups_x, groups_y, 1);
 			}
 
-			cmd.end_region();
+			if (debug_labels)
+				cmd.end_region();
 		}
 	}
 
@@ -395,10 +425,14 @@ bool Decoder::Impl::dequant(CommandBuffer &cmd)
 	            fragment_path ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 	            VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 
-	auto end_dequant = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-	cmd.end_region();
+	if (record_timestamps)
+	{
+		auto end_dequant = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+		device->register_time_interval("GPU", std::move(start_dequant), std::move(end_dequant), "Dequant");
+	}
+	if (debug_labels)
+		cmd.end_region();
 	cmd.enable_subgroup_size_control(false);
-	device->register_time_interval("GPU", std::move(start_dequant), std::move(end_dequant), "Dequant");
 
 	return true;
 }
@@ -445,12 +479,19 @@ Program *Decoder::Impl::request_fused_rgb_program()
 	return fused_rgb;
 }
 
-bool Decoder::Impl::idwt_fragment(CommandBuffer &cmd, const ViewBuffers &views)
+bool Decoder::Impl::idwt_fragment(CommandBuffer &cmd, const ViewBuffers &views, bool record_timestamps)
 {
 	// A missing Cb plane means plane 0 is the RGBA target of the fused final pass.
 	const bool rgb_target = views.planes[0] && !views.planes[1] && !views.planes[2];
 	if (rgb_target && chroma != ChromaSubsampling::Chroma444)
 		return false;
+
+	if (!frag_prog_luma)
+	{
+		frag_prog_luma = device->request_program(shaders.idwt_vs, shaders.idwt_fs[0]);
+		frag_vert_prog_chroma = device->request_program(shaders.idwt_vs, shaders.idwt_fs[1]);
+		frag_horiz_prog_chroma = device->request_program(shaders.idwt_vs, shaders.idwt_fs[2]);
+	}
 
 	const auto add_discard = [&](const Vulkan::Image *img) {
 		if (img)
@@ -481,7 +522,9 @@ bool Decoder::Impl::idwt_fragment(CommandBuffer &cmd, const ViewBuffers &views)
 	}
 	cmd.end_barrier_batch();
 
-	auto start_idwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+	QueryPoolHandle start_idwt;
+	if (record_timestamps)
+		start_idwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
 
 	struct Push
 	{
@@ -497,12 +540,15 @@ bool Decoder::Impl::idwt_fragment(CommandBuffer &cmd, const ViewBuffers &views)
 	{
 		int output_level = input_level - 1;
 
-		char label[128];
-		if (output_level >= 0)
-			snprintf(label, sizeof(label), "Fragment iDWT level %u", output_level);
-		else
-			snprintf(label, sizeof(label), "Fragment iDWT final");
-		cmd.begin_region(label);
+		if (debug_labels)
+		{
+			char label[128];
+			if (output_level >= 0)
+				snprintf(label, sizeof(label), "Fragment iDWT level %u", output_level);
+			else
+				snprintf(label, sizeof(label), "Fragment iDWT final");
+			cmd.begin_region(label);
+		}
 
 		Vulkan::RenderPassInfo rp_info = {};
 
@@ -515,15 +561,15 @@ bool Decoder::Impl::idwt_fragment(CommandBuffer &cmd, const ViewBuffers &views)
 		{
 			rp_info.store_attachments = 0x3;
 			rp_info.num_color_attachments = 2;
-			vert_prog = device->request_program(shaders.idwt_vs, shaders.idwt_fs[1]);
-			horiz_prog = device->request_program(shaders.idwt_vs, shaders.idwt_fs[2]);
+			vert_prog = frag_vert_prog_chroma;
+			horiz_prog = frag_horiz_prog_chroma;
 		}
 		else
 		{
 			rp_info.store_attachments = 0x1;
 			rp_info.num_color_attachments = 1;
-			vert_prog = device->request_program(shaders.idwt_vs, shaders.idwt_fs[0]);
-			horiz_prog = vert_prog;
+			vert_prog = frag_prog_luma;
+			horiz_prog = frag_prog_luma;
 		}
 
 		// Vertical passes.
@@ -717,7 +763,7 @@ bool Decoder::Impl::idwt_fragment(CommandBuffer &cmd, const ViewBuffers &views)
 				rp_info.render_area.offset.y = rp_info.color_attachments[1]->get_view_height();
 
 				cmd.begin_render_pass(rp_info);
-				cmd.set_program(device->request_program(shaders.idwt_vs, shaders.idwt_fs[0]));
+				cmd.set_program(frag_prog_luma);
 				cmd.set_opaque_sprite_state();
 				cmd.set_texture(0, 0, fragment.levels[input_level].vert[0][0]->get_view());
 				cmd.set_texture(0, 1, fragment.levels[input_level].vert[1][0]->get_view());
@@ -743,7 +789,7 @@ bool Decoder::Impl::idwt_fragment(CommandBuffer &cmd, const ViewBuffers &views)
 				rp_info.render_area.offset.y = 0;
 
 				cmd.begin_render_pass(rp_info);
-				cmd.set_program(device->request_program(shaders.idwt_vs, shaders.idwt_fs[0]));
+				cmd.set_program(frag_prog_luma);
 				cmd.set_opaque_sprite_state();
 				cmd.set_texture(0, 0, fragment.levels[input_level].vert[0][0]->get_view());
 				cmd.set_texture(0, 1, fragment.levels[input_level].vert[1][0]->get_view());
@@ -765,11 +811,15 @@ bool Decoder::Impl::idwt_fragment(CommandBuffer &cmd, const ViewBuffers &views)
 			cmd.end_barrier_batch();
 		}
 
-		cmd.end_region();
+		if (debug_labels)
+			cmd.end_region();
 	}
 
-	auto end_idwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
-	device->register_time_interval("GPU", std::move(start_idwt), std::move(end_idwt), "iDWT fragment");
+	if (record_timestamps)
+	{
+		auto end_idwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+		device->register_time_interval("GPU", std::move(start_idwt), std::move(end_idwt), "iDWT fragment");
+	}
 
 	cmd.set_specialization_constant_mask(0);
 
@@ -779,12 +829,14 @@ bool Decoder::Impl::idwt_fragment(CommandBuffer &cmd, const ViewBuffers &views)
 	return true;
 }
 
-bool Decoder::Impl::idwt(CommandBuffer &cmd, const ViewBuffers &views)
+bool Decoder::Impl::idwt(CommandBuffer &cmd, const ViewBuffers &views, bool record_timestamps)
 {
 	cmd.set_program(shaders.idwt[Configuration::get().get_precision()]);
 	cmd.enable_subgroup_size_control(false);
 
-	auto start_idwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+	QueryPoolHandle start_idwt;
+	if (record_timestamps)
+		start_idwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
 	struct
 	{
@@ -812,22 +864,28 @@ bool Decoder::Impl::idwt(CommandBuffer &cmd, const ViewBuffers &views)
 			{
 				for (int c = 0; c < NumComponents; c++)
 				{
-					char label[64];
-					snprintf(label, sizeof(label), "iDWT final, component %u", c);
-					cmd.begin_region(label);
+					if (debug_labels)
+					{
+						char label[64];
+						snprintf(label, sizeof(label), "iDWT final, component %u", c);
+						cmd.begin_region(label);
+					}
 					cmd.set_storage_texture(0, 1, *views.planes[c]);
 					cmd.set_texture(0, 0, *component_layer_views[c][input_level], *mirror_repeat_sampler);
 					cmd.dispatch((push.resolution.x + 15) / 16, (push.resolution.y + 15) / 16, 1);
-					cmd.end_region();
+					if (debug_labels)
+						cmd.end_region();
 				}
 			}
 			else
 			{
 				cmd.set_storage_texture(0, 1, *views.planes[0]);
-				cmd.begin_region("iDWT final");
+				if (debug_labels)
+					cmd.begin_region("iDWT final");
 				cmd.set_texture(0, 0, *component_layer_views[0][input_level], *mirror_repeat_sampler);
 				cmd.dispatch((push.resolution.x + 15) / 16, (push.resolution.y + 15) / 16, 1);
-				cmd.end_region();
+				if (debug_labels)
+					cmd.end_region();
 			}
 		}
 		else
@@ -845,11 +903,15 @@ bool Decoder::Impl::idwt(CommandBuffer &cmd, const ViewBuffers &views)
 				else
 					cmd.set_storage_texture(0, 1, *component_ll_views[c][input_level - 1]);
 
-				char label[64];
-				snprintf(label, sizeof(label), "iDWT level %u, component %u", input_level - 1, c);
-				cmd.begin_region(label);
+				if (debug_labels)
+				{
+					char label[64];
+					snprintf(label, sizeof(label), "iDWT level %u, component %u", input_level - 1, c);
+					cmd.begin_region(label);
+				}
 				cmd.dispatch((push.resolution.x + 15) / 16, (push.resolution.y + 15) / 16, 1);
-				cmd.end_region();
+				if (debug_labels)
+					cmd.end_region();
 			}
 		}
 
@@ -858,8 +920,11 @@ bool Decoder::Impl::idwt(CommandBuffer &cmd, const ViewBuffers &views)
 		            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 	}
 
-	auto end_idwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-	device->register_time_interval("GPU", std::move(start_idwt), std::move(end_idwt), "iDWT");
+	if (record_timestamps)
+	{
+		auto end_idwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+		device->register_time_interval("GPU", std::move(start_idwt), std::move(end_idwt), "iDWT");
+	}
 	return true;
 }
 
@@ -947,35 +1012,61 @@ bool Decoder::Impl::decode_is_ready(bool allow_partial_frame) const
 	return decode_is_ready(allow_partial_frame, 2, 0.9f, nullptr, 0);
 }
 
-bool Decoder::Impl::decode(CommandBuffer &cmd, const ViewBuffers &views)
+bool Decoder::Impl::decode(CommandBuffer &cmd, const ViewBuffers &views, bool record_timestamps, bool allow_direct_upload)
 {
-	cmd.begin_region("Decode uploads");
+	if (debug_labels)
+		cmd.begin_region("Decode uploads");
+	bool direct_payload = false;
+	bool direct_meta = false;
 	{
-		upload_payload(cmd);
+		direct_payload = upload_payload(cmd, allow_direct_upload);
 
-		memcpy(cmd.update_buffer(*dequant_offset_buffer, 0,
-		                         dequant_offset_buffer_cpu.size() * sizeof(dequant_offset_buffer_cpu.front())),
-		       dequant_offset_buffer_cpu.data(), dequant_offset_buffer_cpu.size() * sizeof(dequant_offset_buffer_cpu.front()));
+		const VkDeviceSize offset_bytes = dequant_offset_buffer_cpu.size() * sizeof(dequant_offset_buffer_cpu.front());
+		if (allow_direct_upload)
+		{
+			if (void *mapped = device->map_host_buffer(*dequant_offset_buffer, MEMORY_ACCESS_WRITE_BIT, 0, offset_bytes))
+			{
+				memcpy(mapped, dequant_offset_buffer_cpu.data(), offset_bytes);
+				device->unmap_host_buffer(*dequant_offset_buffer, MEMORY_ACCESS_WRITE_BIT, 0, offset_bytes);
+				direct_meta = true;
+			}
+		}
+		if (!direct_meta)
+		{
+			memcpy(cmd.update_buffer(*dequant_offset_buffer, 0, offset_bytes),
+			       dequant_offset_buffer_cpu.data(), offset_bytes);
+		}
 
-		cmd.barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-		            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-		            use_readonly_texel_buffer ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+		if (!logged_direct_upload && allow_direct_upload)
+		{
+			logged_direct_upload = true;
+			pyro_log("direct host upload: payload=%d meta=%d", direct_payload ? 1 : 0, direct_meta ? 1 : 0);
+		}
+
+		if (!direct_payload || !direct_meta)
+		{
+			cmd.barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+			            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+			            use_readonly_texel_buffer ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+		}
 	}
-	cmd.end_region();
+	if (debug_labels)
+		cmd.end_region();
 
-	if (!dequant(cmd))
+	if (!dequant(cmd, record_timestamps))
 		return false;
 
-	cmd.barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+	if (!direct_payload || !direct_meta)
+		cmd.barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
 
 	if (fragment_path)
 	{
-		if (!idwt_fragment(cmd, views))
+		if (!idwt_fragment(cmd, views, record_timestamps))
 			return false;
 	}
 	else
 	{
-		if (!idwt(cmd, views))
+		if (!idwt(cmd, views, record_timestamps))
 			return false;
 	}
 
@@ -1246,6 +1337,10 @@ bool Decoder::init(Vulkan::Device *device, int width, int height, ChromaSubsampl
 		return false;
 	}
 
+	impl->debug_labels =
+			device->get_device_features().supports_debug_utils &&
+			!device->get_workarounds().broken_debug_labels;
+
 	impl->check_linear_texture_support();
 
 	clear();
@@ -1262,9 +1357,10 @@ bool Decoder::push_packet(const void *data, size_t size)
 	return impl->push_packet(data, size);
 }
 
-bool Decoder::decode(Vulkan::CommandBuffer &cmd, const ViewBuffers &views)
+bool Decoder::decode(Vulkan::CommandBuffer &cmd, const ViewBuffers &views,
+                     bool record_timestamps, bool allow_direct_upload)
 {
-	return impl->decode(cmd, views);
+	return impl->decode(cmd, views, record_timestamps, allow_direct_upload);
 }
 
 bool Decoder::decode_is_ready(bool allow_partial_frame) const

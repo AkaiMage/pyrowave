@@ -198,6 +198,12 @@ PYROWAVE_PUBLIC_API void pyrowave_device_get_vk_device_handles(
 PYROWAVE_PUBLIC_API void
 pyrowave_device_set_command_buffer(pyrowave_device device, VkCommandBuffer cmd);
 
+// Declares that whenever an explicit command buffer is used via pyrowave_device_set_command_buffer,
+// the caller guarantees the previous submission has completed on the GPU before recording the next
+// frame. Allows skipping redundant internal synchronization and staging copies on unified memory.
+PYROWAVE_PUBLIC_API void
+pyrowave_device_set_external_sync(pyrowave_device device, bool caller_synchronized);
+
 // When an explicit command buffer is not used, controls which queue family is preferred for encode or decode operations.
 // This is typically used to select between graphics or async compute encoding.
 // These methods have tradeoffs, but for cross-process encoding, it makes more sense to use async compute encode,

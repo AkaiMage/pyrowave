@@ -8,6 +8,7 @@ EXPORTS
 	pyrowave_create_device_by_compat
 	pyrowave_create_device
 	pyrowave_device_set_command_buffer
+	pyrowave_device_set_external_sync
 	pyrowave_device_report_performance_stats
 	pyrowave_device_get_vk_device_handles
 	pyrowave_device_confirm_interop_support

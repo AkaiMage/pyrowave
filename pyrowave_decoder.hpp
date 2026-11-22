@@ -36,7 +36,8 @@ public:
 	// If fragment path is enabled, the command buffer must support graphics operations.
 	// To synchronize, synchronize with COLOR_OUTPUT / COLOR_ATTACHMENT_WRITE / COLOR_ATTACHMENT_OPTIMAL.
 	// Views must be created with VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT.
-	bool decode(Vulkan::CommandBuffer &cmd, const ViewBuffers &views);
+	bool decode(Vulkan::CommandBuffer &cmd, const ViewBuffers &views,
+	            bool record_timestamps = true, bool allow_direct_upload = false);
 
 	bool decode_is_ready(bool allow_partial_frame) const;
 
