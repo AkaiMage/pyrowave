@@ -142,10 +142,43 @@ index 9f2534de..d81bcf6b 100644
  }
  
 diff --git a/vulkan/context.cpp b/vulkan/context.cpp
-index e76839bf..9a5200cd 100644
+index e76839bf..58c7a312 100644
 --- a/vulkan/context.cpp
 +++ b/vulkan/context.cpp
-@@ -1281,7 +1281,20 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
+@@ -295,7 +295,31 @@ bool Context::init_device_from_instance(VkInstance instance_, VkPhysicalDevice g
+ void Context::destroy_device()
+ {
+ 	if (device != VK_NULL_HANDLE)
+-		device_table.vkDeviceWaitIdle(device);
++	{
++		if (owned_device)
++		{
++			device_table.vkDeviceWaitIdle(device);
++		}
++		else
++		{
++			VkQueue waited[QUEUE_INDEX_COUNT] = {};
++			int waited_count = 0;
++			for (int i = 0; i < QUEUE_INDEX_COUNT; i++)
++			{
++				VkQueue q = queue_info.queues[i];
++				if (q == VK_NULL_HANDLE)
++					continue;
++				bool seen = false;
++				for (int j = 0; j < waited_count; j++)
++					if (waited[j] == q) { seen = true; break; }
++				if (!seen)
++				{
++					waited[waited_count++] = q;
++					device_table.vkQueueWaitIdle(q);
++				}
++			}
++		}
++	}
+ 
+ #if defined(ANDROID) && defined(HAVE_SWAPPY)
+ 	if (device != VK_NULL_HANDLE)
+@@ -1281,7 +1305,20 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
  			return false;
  		};
  
@@ -167,7 +200,7 @@ index e76839bf..9a5200cd 100644
  		{
  			if ((flags & CONTEXT_CREATION_ENABLE_COMPUTE_REALTIME_GLOBAL_PRIORITY_BIT) != 0 &&
  			    supports_prio(global_prio_support[family_index], VK_QUEUE_GLOBAL_PRIORITY_REALTIME))
-@@ -1293,6 +1306,18 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
+@@ -1293,6 +1330,18 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
  			{
  				global_prio_info.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_HIGH;
  			}
@@ -186,7 +219,7 @@ index e76839bf..9a5200cd 100644
  
  			if (global_prio_info.globalPriority != VK_QUEUE_GLOBAL_PRIORITY_MEDIUM)
  			{
-@@ -1394,6 +1419,12 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
+@@ -1394,6 +1443,12 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
  	else
  		ext.supports_external = false;
  
@@ -199,7 +232,7 @@ index e76839bf..9a5200cd 100644
  	if (ext.supports_external)
  	{
  		if (has_extension(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME))
-@@ -1634,8 +1665,9 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
+@@ -1634,8 +1689,9 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
  		}
  		else
  		{
@@ -211,7 +244,7 @@ index e76839bf..9a5200cd 100644
  		}
  	}
  
-@@ -1666,6 +1698,18 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
+@@ -1666,6 +1722,18 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
  		}
  	}
  
@@ -230,7 +263,7 @@ index e76839bf..9a5200cd 100644
  	if (has_extension(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME))
  	{
  		enabled_extensions.push_back(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
-@@ -2308,6 +2352,20 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
+@@ -2308,6 +2376,20 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
  				vr = vkCreateDevice(gpu, &device_info, nullptr, &device);
  			}
  
@@ -251,6 +284,22 @@ index e76839bf..9a5200cd 100644
  			if (vr != VK_SUCCESS)
  			{
  				device = VK_NULL_HANDLE;
+diff --git a/vulkan/context.hpp b/vulkan/context.hpp
+index 3ea4e757..7d771d97 100644
+--- a/vulkan/context.hpp
++++ b/vulkan/context.hpp
+@@ -350,6 +350,11 @@ public:
+ 		owned_device = false;
+ 	}
+ 
++	bool owns_device() const
++	{
++		return owned_device;
++	}
++
+ 	const DeviceFeatures &get_enabled_device_features() const
+ 	{
+ 		return ext;
 diff --git a/vulkan/descriptor_set.cpp b/vulkan/descriptor_set.cpp
 index 31345d2e..666efa70 100644
 --- a/vulkan/descriptor_set.cpp
@@ -286,7 +335,7 @@ index 31345d2e..666efa70 100644
  
  void BindlessDescriptorPool::push_texture(VkImageView view, VkImageLayout layout)
 diff --git a/vulkan/device.cpp b/vulkan/device.cpp
-index 11aeadbd..e340b746 100644
+index 11aeadbd..b032dbc6 100644
 --- a/vulkan/device.cpp
 +++ b/vulkan/device.cpp
 @@ -29,6 +29,7 @@
@@ -327,7 +376,44 @@ index 11aeadbd..e340b746 100644
  	return table->vkQueueSubmit2(queue, count, submits, fence);
  }
  
-@@ -5815,6 +5832,19 @@ const VolkDeviceTable &Device::get_device_table() const
+@@ -2577,9 +2594,33 @@ void Device::wait_idle_nolock()
+ 	{
+ 		if (queue_lock_callback)
+ 			queue_lock_callback();
+-		auto result = table->vkDeviceWaitIdle(device);
+-		if (result != VK_SUCCESS)
+-			LOGE("vkDeviceWaitIdle failed with code: %d\n", result);
++		if (ctx && !ctx->owns_device())
++		{
++			VkQueue waited[QUEUE_INDEX_COUNT] = {};
++			int waited_count = 0;
++			for (int i = 0; i < QUEUE_INDEX_COUNT; i++)
++			{
++				VkQueue q = queue_info.queues[i];
++				if (q == VK_NULL_HANDLE)
++					continue;
++				bool seen = false;
++				for (int j = 0; j < waited_count; j++)
++					if (waited[j] == q) { seen = true; break; }
++				if (!seen)
++				{
++					waited[waited_count++] = q;
++					auto result = table->vkQueueWaitIdle(q);
++					if (result != VK_SUCCESS)
++						LOGE("vkQueueWaitIdle failed with code: %d\n", result);
++				}
++			}
++		}
++		else
++		{
++			auto result = table->vkDeviceWaitIdle(device);
++			if (result != VK_SUCCESS)
++				LOGE("vkDeviceWaitIdle failed with code: %d\n", result);
++		}
+ 		if (queue_unlock_callback)
+ 			queue_unlock_callback();
+ 	}
+@@ -5815,6 +5856,19 @@ const VolkDeviceTable &Device::get_device_table() const
  	return *table;
  }
  
