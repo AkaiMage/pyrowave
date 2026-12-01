@@ -221,7 +221,9 @@ void main()
 {
     uint local_index = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
 
+    int output_layer = registers.output_layer + int(gl_WorkGroupID.z);
     int block_index_32x32 = int(registers.block_offset_32x32 +
+        gl_WorkGroupID.z * gl_NumWorkGroups.x * gl_NumWorkGroups.y +
         gl_WorkGroupID.y * registers.block_stride_32x32 +
         gl_WorkGroupID.x);
 
@@ -243,7 +245,7 @@ void main()
     {
         for (int j = 0; j < 2; j++)
             for (int i = 0; i < 4; i++)
-                imageStore(uDequantImg, ivec3(coord + ivec2(i, j), registers.output_layer), vec4(0.0));
+                imageStore(uDequantImg, ivec3(coord + ivec2(i, j), output_layer), vec4(0.0));
         return;
     }
 
@@ -387,5 +389,5 @@ void main()
     // Write output.
     for (int j = 0; j < 2; j++)
         for (int i = 0; i < 4; i++)
-            imageStore(uDequantImg, ivec3(coord + ivec2(i, j), registers.output_layer), vec4(v[j][i]));
+            imageStore(uDequantImg, ivec3(coord + ivec2(i, j), output_layer), vec4(v[j][i]));
 }

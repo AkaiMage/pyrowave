@@ -8,6 +8,7 @@
 #include "pyrowave_common.hpp"
 #include "shaders/idwt_fs_spv.h"
 #include "shaders/idwt_rgb_spv.h"
+#include "shaders/wavelet_dequant_spv.h"
 #include <algorithm>
 #include <cstdarg>
 #include <cstdio>
@@ -67,6 +68,7 @@ struct Decoder::Impl final : public WaveletBuffers
 	Program *frag_prog_luma = nullptr;
 	Program *frag_vert_prog_chroma = nullptr;
 	Program *frag_horiz_prog_chroma = nullptr;
+	Program *batched_dequant_progs[3] = {};
 	bool debug_labels = false;
 	bool logged_direct_upload = false;
 	bool last_direct_upload = false;
@@ -345,12 +347,29 @@ bool Decoder::Impl::dequant(CommandBuffer &cmd, bool record_timestamps)
 		return false;
 	}
 
+	int storage_mode = 0;
 	if (payload_r8_image && payload_r16_image && payload_r32_image)
-		cmd.set_program(shaders.wavelet_dequant[2]);
+		storage_mode = 2;
 	else if (use_readonly_texel_buffer)
-		cmd.set_program(shaders.wavelet_dequant[1]);
-	else
-		cmd.set_program(shaders.wavelet_dequant[0]);
+		storage_mode = 1;
+
+	if (!batched_dequant_progs[storage_mode])
+	{
+		static const uint32_t *const kDequantSpv[3] = {
+			wavelet_dequant_0_spv, wavelet_dequant_1_spv, wavelet_dequant_2_spv
+		};
+		static const size_t kDequantBytes[3] = {
+			sizeof(wavelet_dequant_0_spv), sizeof(wavelet_dequant_1_spv), sizeof(wavelet_dequant_2_spv)
+		};
+		static const int kDequantRefl[3] = { 6264, 6612, 6960 };
+		ResourceLayout layout;
+		if (layout.unserialize(reflection_bank + kDequantRefl[storage_mode], 348))
+			batched_dequant_progs[storage_mode] =
+				device->request_program(kDequantSpv[storage_mode], kDequantBytes[storage_mode], &layout);
+	}
+	cmd.set_program(batched_dequant_progs[storage_mode]
+	                    ? batched_dequant_progs[storage_mode]
+	                    : shaders.wavelet_dequant[storage_mode]);
 
 	if (debug_labels)
 		cmd.begin_region("DWT dequant");
@@ -411,14 +430,25 @@ bool Decoder::Impl::dequant(CommandBuffer &cmd, bool record_timestamps)
 
 			cmd.set_storage_texture(0, 0, *component_layer_views[component][level]);
 
-			for (int band = (level == DecompositionLevels - 1 ? 0 : 1); band < 4; band++)
+			const int start_band = (level == DecompositionLevels - 1 ? 0 : 1);
+			if (batched_dequant_progs[storage_mode])
 			{
-				push.output_layer = band;
-				push.block_offset_32x32 = block_meta[component][level][band].block_offset_32x32;
-				push.block_stride_32x32 = block_meta[component][level][band].block_stride_32x32;
+				push.output_layer = start_band;
+				push.block_offset_32x32 = block_meta[component][level][start_band].block_offset_32x32;
+				push.block_stride_32x32 = block_meta[component][level][start_band].block_stride_32x32;
 				cmd.push_constants(&push, 0, sizeof(push));
-
-				cmd.dispatch(groups_x, groups_y, 1);
+				cmd.dispatch(groups_x, groups_y, uint32_t(4 - start_band));
+			}
+			else
+			{
+				for (int band = start_band; band < 4; band++)
+				{
+					push.output_layer = band;
+					push.block_offset_32x32 = block_meta[component][level][band].block_offset_32x32;
+					push.block_stride_32x32 = block_meta[component][level][band].block_stride_32x32;
+					cmd.push_constants(&push, 0, sizeof(push));
+					cmd.dispatch(groups_x, groups_y, 1);
+				}
 			}
 
 			if (debug_labels)
@@ -529,13 +559,16 @@ bool Decoder::Impl::idwt_fragment(CommandBuffer &cmd, const ViewBuffers &views, 
 	};
 
 	cmd.begin_barrier_batch();
-	for (auto &level : fragment.levels)
+	for (int lvl = 0; lvl < DecompositionLevels; lvl++)
 	{
+		auto &level = fragment.levels[lvl];
 		for (auto &vert : level.vert)
 			for (auto &comp : vert)
 				add_discard(comp.get());
-		for (auto &comp : level.horiz)
-			add_discard(comp.get());
+		// Level DecompositionLevels - 1 never uses horiz[] (only levels 0..DecompositionLevels-2).
+		if (lvl < DecompositionLevels - 1)
+			for (auto &comp : level.horiz)
+				add_discard(comp.get());
 	}
 	cmd.end_barrier_batch();
 
