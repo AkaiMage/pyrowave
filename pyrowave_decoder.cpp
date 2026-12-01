@@ -6,6 +6,7 @@
 #include "image.hpp"
 #include "math.hpp"
 #include "pyrowave_common.hpp"
+#include "shaders/idwt_fs_spv.h"
 #include "shaders/idwt_rgb_spv.h"
 #include <algorithm>
 #include <cstdarg>
@@ -488,9 +489,21 @@ bool Decoder::Impl::idwt_fragment(CommandBuffer &cmd, const ViewBuffers &views, 
 
 	if (!frag_prog_luma)
 	{
-		frag_prog_luma = device->request_program(shaders.idwt_vs, shaders.idwt_fs[0]);
-		frag_vert_prog_chroma = device->request_program(shaders.idwt_vs, shaders.idwt_fs[1]);
-		frag_horiz_prog_chroma = device->request_program(shaders.idwt_vs, shaders.idwt_fs[2]);
+		auto load_fp16_fs = [&](const uint32_t *spv, size_t bytes, int refl_offset, Vulkan::Shader *fallback) {
+			ResourceLayout layout;
+			if (layout.unserialize(reflection_bank + refl_offset, 348))
+			{
+				if (auto *sh = device->request_shader(spv, bytes, &layout))
+					return sh;
+			}
+			return fallback;
+		};
+		auto *fs0 = load_fp16_fs(idwt_fs_0_spv, sizeof(idwt_fs_0_spv), 3480, shaders.idwt_fs[0]);
+		auto *fs1 = load_fp16_fs(idwt_fs_1_spv, sizeof(idwt_fs_1_spv), 3828, shaders.idwt_fs[1]);
+		auto *fs2 = load_fp16_fs(idwt_fs_2_spv, sizeof(idwt_fs_2_spv), 4176, shaders.idwt_fs[2]);
+		frag_prog_luma = device->request_program(shaders.idwt_vs, fs0);
+		frag_vert_prog_chroma = device->request_program(shaders.idwt_vs, fs1);
+		frag_horiz_prog_chroma = device->request_program(shaders.idwt_vs, fs2);
 	}
 
 	const auto add_discard = [&](const Vulkan::Image *img) {

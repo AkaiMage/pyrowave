@@ -26,7 +26,7 @@ layout(location = 0, component = 2) in float vIntCoord;
 #endif
 
 #if OUTPUT_PLANES == 4
-layout(location = 0) out vec4 oRGB;
+layout(location = 0) out mediump vec4 oRGB;
 #else
 layout(location = 0) out mediump float oY;
 #if OUTPUT_PLANES == 2
@@ -65,16 +65,16 @@ const ivec2 OFFSET_C  = VERTICAL ? ivec2(0, 2) : ivec2(2, 0);
 const ivec2 OFFSET_P1 = VERTICAL ? ivec2(0, 3) : ivec2(3, 0);
 const ivec2 OFFSET_P2 = VERTICAL ? ivec2(0, 4) : ivec2(4, 0);
 
-const float SYNTHESIS_LP_0 = 1.11508705;
-const float SYNTHESIS_LP_1 = 0.591271763114;
-const float SYNTHESIS_LP_2 = -0.057543526229;
-const float SYNTHESIS_LP_3 = -0.091271763114;
+const mediump float SYNTHESIS_LP_0 = 1.11508705;
+const mediump float SYNTHESIS_LP_1 = 0.591271763114;
+const mediump float SYNTHESIS_LP_2 = -0.057543526229;
+const mediump float SYNTHESIS_LP_3 = -0.091271763114;
 
-const float SYNTHESIS_HP_0 = 0.602949018236;
-const float SYNTHESIS_HP_1 = -0.266864118443;
-const float SYNTHESIS_HP_2 = -0.078223266529;
-const float SYNTHESIS_HP_3 = 0.016864118443;
-const float SYNTHESIS_HP_4 = 0.026748757411;
+const mediump float SYNTHESIS_HP_0 = 0.602949018236;
+const mediump float SYNTHESIS_HP_1 = -0.266864118443;
+const mediump float SYNTHESIS_HP_2 = -0.078223266529;
+const mediump float SYNTHESIS_HP_3 = 0.016864118443;
+const mediump float SYNTHESIS_HP_4 = 0.026748757411;
 
 layout(push_constant) uniform Registers
 {
@@ -84,11 +84,15 @@ layout(push_constant) uniform Registers
 	int aligned_transform_size;
 };
 
-float[10] sample_component_gather(mediump texture2D tex_even, mediump texture2D tex_odd)
+void sample_component_gather(
+	bool is_odd,
+	mediump texture2D tex_even, mediump texture2D tex_odd,
+	out mediump float c1, out mediump float c2, out mediump float c3,
+	out mediump float c4, out mediump float c5, out mediump float c6,
+	out mediump float c7, out mediump float c8, out mediump float c9)
 {
-	float components[10];
 	vec2 gather_uv = vUV + half_texel_offset;
-	vec2 even0, even1, odd0, odd1;
+	mediump vec2 even0, even1, odd0, odd1;
 
 	if (VERTICAL)
 	{
@@ -105,53 +109,69 @@ float[10] sample_component_gather(mediump texture2D tex_even, mediump texture2D 
 		odd1 = textureGatherOffset(sampler2D(tex_odd, uSampler), gather_uv, OFFSET_C).wz;
 	}
 
-	components[0] = 0.0;
-	components[1] = odd0.x;
-	components[2] = even0.x;
-	components[3] = odd0.y;
-	components[4] = even0.y;
-	components[5] = odd1.x;
-	components[6] = even1.x;
-	components[7] = odd1.y;
-	components[8] = even1.y;
-	components[9] = textureLodOffset(sampler2D(tex_odd, uSampler), vUV, 0.0, OFFSET_P2).x;
-
-	return components;
+	c1 = odd0.x;
+	c2 = even0.x;
+	c3 = odd0.y;
+	c4 = even0.y;
+	c5 = odd1.x;
+	c6 = even1.x;
+	c7 = odd1.y;
+	c8 = even1.y;
+	// Even pixels (W4 == 0) never read tap 9 (OFFSET_P2).
+	c9 = is_odd ? textureLodOffset(sampler2D(tex_odd, uSampler), vUV, 0.0, OFFSET_P2).x : 0.0;
 }
 
-vec2[10] sample_component_gather2(mediump texture2D tex_even, mediump texture2D tex_odd)
+void sample_component_gather2(
+	bool is_odd,
+	mediump texture2D tex_even, mediump texture2D tex_odd,
+	out mediump vec2 c1, out mediump vec2 c2, out mediump vec2 c3,
+	out mediump vec2 c4, out mediump vec2 c5, out mediump vec2 c6,
+	out mediump vec2 c7, out mediump vec2 c8, out mediump vec2 c9)
 {
-	vec2 components[10];
-
 	// Little point in using gather here, at least for now.
-	components[0] = vec2(0.0);
-	components[1] = textureLodOffset(sampler2D(tex_odd, uSampler), vUV, 0.0, OFFSET_M2).xy;
-	components[2] = textureLodOffset(sampler2D(tex_even, uSampler), vUV, 0.0, OFFSET_M1).xy;
-	components[3] = textureLodOffset(sampler2D(tex_odd, uSampler), vUV, 0.0, OFFSET_M1).xy;
-	components[4] = textureLodOffset(sampler2D(tex_even, uSampler), vUV, 0.0, OFFSET_C).xy;
-	components[5] = textureLodOffset(sampler2D(tex_odd, uSampler), vUV, 0.0, OFFSET_C).xy;
-	components[6] = textureLodOffset(sampler2D(tex_even, uSampler), vUV, 0.0, OFFSET_P1).xy;
-	components[7] = textureLodOffset(sampler2D(tex_odd, uSampler), vUV, 0.0, OFFSET_P1).xy;
-	components[8] = textureLodOffset(sampler2D(tex_even, uSampler), vUV, 0.0, OFFSET_P2).xy;
-	components[9] = textureLodOffset(sampler2D(tex_odd, uSampler), vUV, 0.0, OFFSET_P2).xy;
-
-	return components;
+	c1 = textureLodOffset(sampler2D(tex_odd, uSampler), vUV, 0.0, OFFSET_M2).xy;
+	c2 = textureLodOffset(sampler2D(tex_even, uSampler), vUV, 0.0, OFFSET_M1).xy;
+	c3 = textureLodOffset(sampler2D(tex_odd, uSampler), vUV, 0.0, OFFSET_M1).xy;
+	c4 = textureLodOffset(sampler2D(tex_even, uSampler), vUV, 0.0, OFFSET_C).xy;
+	c5 = textureLodOffset(sampler2D(tex_odd, uSampler), vUV, 0.0, OFFSET_C).xy;
+	c6 = textureLodOffset(sampler2D(tex_even, uSampler), vUV, 0.0, OFFSET_P1).xy;
+	c7 = textureLodOffset(sampler2D(tex_odd, uSampler), vUV, 0.0, OFFSET_P1).xy;
+	// Even pixels never read taps 8 or 9 (OFFSET_P2).
+	if (is_odd)
+	{
+		c8 = textureLodOffset(sampler2D(tex_even, uSampler), vUV, 0.0, OFFSET_P2).xy;
+		c9 = textureLodOffset(sampler2D(tex_odd, uSampler), vUV, 0.0, OFFSET_P2).xy;
+	}
+	else
+	{
+		c8 = vec2(0.0);
+		c9 = vec2(0.0);
+	}
 }
 
 void main()
 {
 	bool is_odd = (int(vIntCoord) & 1) != 0;
 
-	float Y[10] = sample_component_gather(uYEven, uYOdd);
+	mediump float y1, y2, y3, y4, y5, y6, y7, y8, y9;
+	sample_component_gather(is_odd, uYEven, uYOdd, y1, y2, y3, y4, y5, y6, y7, y8, y9);
 #if INPUT_PLANES == 2
-	vec2 CbCr[10] = sample_component_gather2(uCbCrEven, uCbCrOdd);
+	mediump vec2 cbcr1, cbcr2, cbcr3, cbcr4, cbcr5, cbcr6, cbcr7, cbcr8, cbcr9;
+	sample_component_gather2(is_odd, uCbCrEven, uCbCrOdd, cbcr1, cbcr2, cbcr3, cbcr4, cbcr5, cbcr6, cbcr7, cbcr8, cbcr9);
 #elif INPUT_PLANES == 3
-	float Cb[10] = sample_component_gather(uCbEven, uCbOdd);
-	float Cr[10] = sample_component_gather(uCrEven, uCrOdd);
-	vec2 CbCr[10];
-	[[unroll]]
-	for (int i = 0; i < 10; i++)
-		CbCr[i] = vec2(Cb[i], Cr[i]);
+	mediump float cb1, cb2, cb3, cb4, cb5, cb6, cb7, cb8, cb9;
+	mediump float cr1, cr2, cr3, cr4, cr5, cr6, cr7, cr8, cr9;
+	sample_component_gather(is_odd, uCbEven, uCbOdd, cb1, cb2, cb3, cb4, cb5, cb6, cb7, cb8, cb9);
+	sample_component_gather(is_odd, uCrEven, uCrOdd, cr1, cr2, cr3, cr4, cr5, cr6, cr7, cr8, cr9);
+	mediump vec2 cbcr1 = vec2(cb1, cr1);
+	mediump vec2 cbcr2 = vec2(cb2, cr2);
+	mediump vec2 cbcr3 = vec2(cb3, cr3);
+	mediump vec2 cbcr4 = vec2(cb4, cr4);
+	mediump vec2 cbcr5 = vec2(cb5, cr5);
+	mediump vec2 cbcr6 = vec2(cb6, cr6);
+	mediump vec2 cbcr7 = vec2(cb7, cr7);
+	mediump vec2 cbcr8 = vec2(cb8, cr8);
+	mediump vec2 cbcr9 = vec2(cb9, cr9);
 #endif
 
 	if (EDGE_CONDITION < 0)
@@ -161,9 +181,9 @@ void main()
 		if (vIntCoord < 1.0)
 		{
 			// Y4 is the pivot.
-			Y[2] = Y[6];
-#if INPUT_SAMPLES > 1
-			CbCr[2] = CbCr[6];
+			y2 = y6;
+#if INPUT_PLANES > 1
+			cbcr2 = cbcr6;
 #endif
 		}
 	}
@@ -173,33 +193,33 @@ void main()
 		{
 			// We're on the last two pixels.
 			// Y5 is the pivot. LP inputs behave as expected when using mirroring.
-			Y[7] = Y[3];
-			Y[9] = Y[1];
-#if INPUT_SAMPLES > 1
-			CbCr[7] = CbCr[3];
-			CbCr[9] = CbCr[1];
+			y7 = y3;
+			y9 = y1;
+#if INPUT_PLANES > 1
+			cbcr7 = cbcr3;
+			cbcr9 = cbcr1;
 #endif
 		}
 		else if (vIntCoord + 4.0 >= aligned_transform_size)
 		{
 			// Y7 is the pivot.
-			Y[9] = Y[5];
-#if INPUT_SAMPLES > 1
-			CbCr[9] = CbCr[5];
+			y9 = y5;
+#if INPUT_PLANES > 1
+			cbcr9 = cbcr5;
 #endif
 		}
 	}
 
 #if INPUT_PLANES > 1
 #define AccumT vec3
-#define GenInput(comp) vec3(Y[comp], CbCr[comp])
+#define GenInput(idx) vec3(y##idx, cbcr##idx)
 #else
 #define AccumT float
-#define GenInput(comp) Y[comp]
+#define GenInput(idx) y##idx
 #endif
 
-	AccumT C0, C1, C2, C3, C4;
-	float W0, W1, W2, W3, W4;
+	mediump AccumT C0, C1, C2, C3, C4;
+	mediump float W0, W1, W2, W3, W4;
 
 	// Not ideal, but gotta do what we gotta do.
 	// GPU will have to take both paths here,
@@ -233,28 +253,19 @@ void main()
 		W4 = 0.0;
 	}
 
-	AccumT result = C0 * W0 + C1 * W1 + C2 * W2 + C3 * W3 + C4 * W4;
+	mediump AccumT result = C0 * W0 + C1 * W1 + C2 * W2 + C3 * W3 + C4 * W4;
 
 #if OUTPUT_PLANES == 4
-	// Quantize the same way the R8 attachments did, then apply the full-range
-	// BT.709 matrix the separate color pass used to run.
-	mediump vec3 yuv = result;
-	if (FINAL_Y)
-		yuv.x += 0.5;
-	if (FINAL_CBCR)
-		yuv.yz += 0.5;
-	float y = roundEven(clamp(float(yuv.x), 0.0, 1.0) * 255.0) / 255.0;
-	float cb = roundEven(clamp(float(yuv.y), 0.0, 1.0) * 255.0) / 255.0;
-	float cr = roundEven(clamp(float(yuv.z), 0.0, 1.0) * 255.0) / 255.0;
-	cb -= 128.0 / 255.0;
-	cr -= 128.0 / 255.0;
-	const float kr = 0.2126;
-	const float kg = 0.7152;
-	const float kb = 0.0722;
-	float red = y + cr * (2.0 * (1.0 - kr));
-	float blue = y + cb * (2.0 * (1.0 - kb));
-	float green = (y - kr * red - kb * blue) / kg;
-	oRGB = vec4(clamp(red, 0.0, 1.0), clamp(green, 0.0, 1.0), clamp(blue, 0.0, 1.0), 1.0);
+	// Direct mediump full-range BT.709 RGB conversion into RGBA8_UNORM.
+	// Vector form avoids scalar RelaxedPrecision OpExtInst Fma on Adreno 650.
+	mediump float y = clamp(FINAL_Y ? (result.x + 0.5) : result.x, 0.0, 1.0);
+	mediump vec2 cbcr = FINAL_CBCR
+		? clamp(result.yz, vec2(-0.5), vec2(0.5))
+		: (clamp(result.yz, vec2(0.0), vec2(1.0)) - vec2(128.0 / 255.0));
+	mediump vec3 rgb = vec3(y)
+		+ cbcr.x * vec3(0.0, -0.187324, 1.8556)
+		+ cbcr.y * vec3(1.5748, -0.468124, 0.0);
+	oRGB = vec4(clamp(rgb, vec3(0.0), vec3(1.0)), 1.0);
 #elif OUTPUT_PLANES == 3
 	oY = result.x;
 	oCb = result.y;
