@@ -39,6 +39,11 @@ public:
 	bool decode(Vulkan::CommandBuffer &cmd, const ViewBuffers &views,
 	            bool record_timestamps = true, bool allow_direct_upload = false);
 
+	// Direct host-mapped upload for pre-recorded command buffer replay (zero Vulkan recording).
+	bool upload_host_only(uint64_t &out_generation);
+	uint64_t get_payload_generation() const;
+	bool last_decode_was_direct_upload() const;
+
 	bool decode_is_ready(bool allow_partial_frame) const;
 
 	// A more refined version of decode_is_ready() that allows a bit more control.

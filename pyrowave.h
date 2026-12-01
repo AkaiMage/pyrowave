@@ -689,6 +689,25 @@ pyrowave_decoder_decode_cpu_buffer_complete(pyrowave_decoder decoder, const pyro
 PYROWAVE_PUBLIC_API void
 pyrowave_decoder_set_ycbcr_scaling_factor(pyrowave_decoder decoder, float factor);
 
+// Direct host-mapped upload for pre-recorded command buffer replay (returns PYROWAVE_SUCCESS when
+// payload + dequant metadata were uploaded directly with zero Vulkan commands required).
+PYROWAVE_PUBLIC_API pyrowave_result
+pyrowave_decoder_upload_host_only(pyrowave_decoder decoder, uint64_t *out_generation);
+
+PYROWAVE_PUBLIC_API uint64_t
+pyrowave_decoder_get_buffer_generation(pyrowave_decoder decoder);
+
+PYROWAVE_PUBLIC_API bool
+pyrowave_decoder_last_upload_was_direct(pyrowave_decoder decoder);
+
+// When preserve is true, decode_gpu_buffer skips next_frame_context() so descriptor sets baked into
+// caller-owned reusable command buffers stay valid until pyrowave_device_next_frame() is called.
+PYROWAVE_PUBLIC_API void
+pyrowave_device_set_preserve_descriptors(pyrowave_device device, bool preserve);
+
+PYROWAVE_PUBLIC_API void
+pyrowave_device_next_frame(pyrowave_device device);
+
 // Implementation ensures GPU is idle before destroying objects.
 PYROWAVE_PUBLIC_API void pyrowave_decoder_destroy(pyrowave_decoder decoder);
 //////

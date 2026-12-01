@@ -46,6 +46,7 @@ struct pyrowave_device_opaque
 	VkCommandBuffer cmd = VK_NULL_HANDLE;
 	CommandBuffer::Type queue_type = CommandBuffer::Type::Generic;
 	bool caller_synchronized = false;
+	bool preserve_descriptors = false;
 };
 
 void pyrowave_device_set_command_buffer(pyrowave_device device, VkCommandBuffer cmd)
@@ -56,6 +57,18 @@ void pyrowave_device_set_command_buffer(pyrowave_device device, VkCommandBuffer 
 void pyrowave_device_set_external_sync(pyrowave_device device, bool caller_synchronized)
 {
 	device->caller_synchronized = caller_synchronized;
+}
+
+void pyrowave_device_set_preserve_descriptors(pyrowave_device device, bool preserve)
+{
+	device->preserve_descriptors = preserve;
+}
+
+void pyrowave_device_next_frame(pyrowave_device device)
+{
+	Util::register_thread_index(0);
+	Util::set_thread_logging_interface(&null_logger);
+	device->device.next_frame_context();
 }
 
 VkQueueGlobalPriority pyrowave_device_get_global_priority(pyrowave_device device)
@@ -1887,7 +1900,8 @@ pyrowave_decoder_decode_gpu_buffer(pyrowave_decoder decoder,
 
 	Util::set_thread_logging_interface(&null_logger);
 	auto *device = decoder->device;
-	device->next_frame_context();
+	if (!decoder->pyro_device->preserve_descriptors)
+		device->next_frame_context();
 
 	const VkImageUsageFlags usage =
 		decoder->fragment_path ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VK_IMAGE_USAGE_STORAGE_BIT;
@@ -2192,6 +2206,31 @@ pyrowave_decoder_decode_cpu_buffer_synchronous(pyrowave_decoder decoder, const p
 void pyrowave_decoder_set_ycbcr_scaling_factor(pyrowave_decoder decoder, float factor)
 {
 	decoder->ycbcr_scaling_factor = factor;
+}
+
+pyrowave_result
+pyrowave_decoder_upload_host_only(pyrowave_decoder decoder, uint64_t *out_generation)
+{
+	if (!decoder)
+		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+	Util::register_thread_index(0);
+	Util::set_thread_logging_interface(&null_logger);
+	uint64_t gen = 0;
+	if (!decoder->decoder.upload_host_only(gen))
+		return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
+	if (out_generation)
+		*out_generation = gen;
+	return PYROWAVE_SUCCESS;
+}
+
+uint64_t pyrowave_decoder_get_buffer_generation(pyrowave_decoder decoder)
+{
+	return decoder ? decoder->decoder.get_payload_generation() : 0;
+}
+
+bool pyrowave_decoder_last_upload_was_direct(pyrowave_decoder decoder)
+{
+	return decoder && decoder->decoder.last_decode_was_direct_upload();
 }
 
 void pyrowave_decoder_destroy(pyrowave_decoder decoder)

@@ -69,12 +69,15 @@ struct Decoder::Impl final : public WaveletBuffers
 	Program *frag_horiz_prog_chroma = nullptr;
 	bool debug_labels = false;
 	bool logged_direct_upload = false;
+	bool last_direct_upload = false;
+	uint64_t payload_generation = 0;
 	Program *request_fused_rgb_program();
 	void init_block_meta() override;
 	void clear();
 
 	// Returns true when payload was uploaded directly via host-mapped memory (no staging copy).
 	bool upload_payload(CommandBuffer &cmd, bool allow_direct_upload);
+	bool upload_host_only(uint64_t &out_generation);
 
 	void check_linear_texture_support();
 };
@@ -103,9 +106,10 @@ bool Decoder::Impl::upload_payload(CommandBuffer &cmd, bool allow_direct_upload)
 			VK_BUFFER_USAGE_TRANSFER_DST_BIT |
 			VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
 			VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT;
-		bufinfo.domain = BufferDomain::Device;
+		bufinfo.domain = BufferDomain::LinkedDeviceHostPreferDevice;
 		payload_data = device->create_buffer(bufinfo);
 		device->set_name(*payload_data, "payload-data");
+		payload_generation++;
 
 		if (use_readonly_texel_buffer)
 		{
@@ -309,7 +313,7 @@ void Decoder::Impl::init_block_meta()
 	WaveletBuffers::init_block_meta();
 
 	BufferCreateInfo info;
-	info.domain = BufferDomain::Device;
+	info.domain = BufferDomain::LinkedDeviceHostPreferDevice;
 	info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
 	info.size = block_count_32x32 * sizeof(uint32_t);
@@ -1055,6 +1059,7 @@ bool Decoder::Impl::decode(CommandBuffer &cmd, const ViewBuffers &views, bool re
 			logged_direct_upload = true;
 			pyro_log("direct host upload: payload=%d meta=%d", direct_payload ? 1 : 0, direct_meta ? 1 : 0);
 		}
+		last_direct_upload = direct_payload && direct_meta;
 
 		if (!direct_payload || !direct_meta)
 		{
@@ -1259,7 +1264,7 @@ void Decoder::Impl::check_linear_texture_support()
 			VK_BUFFER_USAGE_TRANSFER_DST_BIT |
 			VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
 			VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT;
-	bufinfo.domain = BufferDomain::Device;
+	bufinfo.domain = BufferDomain::LinkedDeviceHostPreferDevice;
 	bufinfo.allocation_requirements.alignment = alignment;
 	bufinfo.allocation_requirements.size = bytes;
 	bufinfo.allocation_requirements.memoryTypeBits = type_bits;
@@ -1370,10 +1375,59 @@ bool Decoder::push_packet(const void *data, size_t size)
 	return impl->push_packet(data, size);
 }
 
+bool Decoder::Impl::upload_host_only(uint64_t &out_generation)
+{
+	if (!last_direct_upload || need_image_transition || !payload_data || !dequant_offset_buffer)
+		return false;
+
+	const VkDeviceSize required_size = payload_data_cpu.size() * sizeof(uint32_t);
+	const VkDeviceSize required_size_padded = required_size + 16;
+	if (required_size_padded > payload_data->get_create_info().size)
+		return false;
+
+	if (!payload_data_cpu.empty())
+	{
+		void *mapped = device->map_host_buffer(*payload_data, MEMORY_ACCESS_WRITE_BIT, 0, required_size);
+		if (!mapped)
+			return false;
+		memcpy(mapped, payload_data_cpu.data(), required_size);
+		device->unmap_host_buffer(*payload_data, MEMORY_ACCESS_WRITE_BIT, 0, required_size);
+	}
+
+	const VkDeviceSize offset_bytes = dequant_offset_buffer_cpu.size() * sizeof(dequant_offset_buffer_cpu.front());
+	if (offset_bytes > 0)
+	{
+		void *mapped = device->map_host_buffer(*dequant_offset_buffer, MEMORY_ACCESS_WRITE_BIT, 0, offset_bytes);
+		if (!mapped)
+			return false;
+		memcpy(mapped, dequant_offset_buffer_cpu.data(), offset_bytes);
+		device->unmap_host_buffer(*dequant_offset_buffer, MEMORY_ACCESS_WRITE_BIT, 0, offset_bytes);
+	}
+
+	decoded_frame_for_current_sequence = true;
+	out_generation = payload_generation;
+	return true;
+}
+
 bool Decoder::decode(Vulkan::CommandBuffer &cmd, const ViewBuffers &views,
                      bool record_timestamps, bool allow_direct_upload)
 {
 	return impl->decode(cmd, views, record_timestamps, allow_direct_upload);
+}
+
+bool Decoder::upload_host_only(uint64_t &out_generation)
+{
+	return impl->upload_host_only(out_generation);
+}
+
+uint64_t Decoder::get_payload_generation() const
+{
+	return impl->payload_generation;
+}
+
+bool Decoder::last_decode_was_direct_upload() const
+{
+	return impl->last_direct_upload;
 }
 
 bool Decoder::decode_is_ready(bool allow_partial_frame) const
